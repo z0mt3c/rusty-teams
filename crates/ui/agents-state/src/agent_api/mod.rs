@@ -256,10 +256,26 @@ pub fn register_org(org: &str, store: Arc<Store>, cx: &App) {
     }
 }
 
-pub fn forget_org(org: &str, cx: &App) {
-    if let Some(api) = handle(cx) {
-        api.read(cx).source.remove_org(org);
-    }
+/// Nobody sends a closed org's writes any more, so those waiting to go out directly wait for review.
+pub fn forget_org(org: &str, cx: &mut App) {
+    let Some(api) = handle(cx) else {
+        return;
+    };
+    api.update(cx, |api, cx| {
+        api.source.remove_org(org);
+        let org = Some(org);
+        for entry in api.proposals.values_mut() {
+            if entry.proposal.org.as_deref() == org {
+                entry.proposal.direct = false;
+            }
+        }
+        for reaction in api.reactions.values_mut() {
+            if reaction.org.as_deref() == org {
+                reaction.direct = false;
+            }
+        }
+        cx.notify();
+    });
 }
 
 /// The account's orgs, home included, for their names and `list_orgs`.
@@ -1201,7 +1217,7 @@ mod tests {
     use std::sync::Arc;
 
     use gpui_kit::{AppContext as _, TestAppContext};
-    use mcp::{Access, NewProposal, Outcome, Proposal, ProposalFile};
+    use mcp::{Access, AgentPolicy, NewProposal, Outcome, Proposal, ProposalFile};
     use store::Store;
 
     use super::{
@@ -1271,6 +1287,40 @@ mod tests {
 
     const GUEST: &str = "guest-id";
     const NOTES: &str = "48:notes";
+
+    #[gpui_kit::test]
+    fn a_direct_write_of_an_org_that_closed_waits_for_review(cx: &mut TestAppContext) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        cx.update(|cx| super::init(store, true, cx));
+        let hub = cx.update(|cx| super::handle(cx).unwrap().read(cx).hub.clone());
+        let mut policy = hub.saved_policy();
+        policy.orgs.insert(
+            GUEST.to_owned(),
+            AgentPolicy {
+                enabled: true,
+                review: false,
+                ..AgentPolicy::default()
+            },
+        );
+        hub.set_policy(policy);
+        let sent = hub
+            .add_proposal(NewProposal {
+                conversation_id: NOTES.to_owned(),
+                text: "guest draft".to_owned(),
+                org: Some(GUEST.to_owned()),
+                direct: true,
+                ..NewProposal::default()
+            })
+            .unwrap();
+        assert!(sent.direct);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(super::direct_messages(cx).len(), 1);
+            super::forget_org(GUEST, cx);
+            assert!(super::direct_messages(cx).is_empty());
+            assert!(super::proposal(Some(GUEST), NOTES, cx).is_some());
+        });
+    }
 
     /// Every org has a `48:notes`: the guest's must never act on the home org's.
     #[gpui_kit::test]
