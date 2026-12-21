@@ -47,6 +47,7 @@ const WAIT_FOR_EVENT: &str = "wait_for_event";
 const SCHEDULE_WAKEUP: &str = "schedule_wakeup";
 const SESSION_ID: &str = "session_id";
 /// The same answer for an unknown org and one the user did not share, so neither leaks.
+const ORG_AMBIGUOUS: &str = "org name is ambiguous, use its id (list_orgs shows the ids)";
 const ORG_NOT_FOUND: &str = "org not found or not shared with agents (share it in rusty-teams Settings > MCP, list_orgs shows the shared orgs)";
 const GUEST_ORG_NO_CALENDAR: &str = "a guest org has no calendar in rusty-teams, use the home org";
 const WRITE_DISABLED: &str = "writing is turned off (enable it in rusty-teams Settings > MCP)";
@@ -1588,23 +1589,27 @@ impl TeamsTools {
     /// The default org is always the home org; another org only once the user shared it.
     fn org(&self, requested: Option<&str>) -> Result<OrgScope, String> {
         let wanted = requested.map(str::trim).filter(|wanted| !wanted.is_empty());
-        let info = self
+        let policy = self.hub.policy();
+        // An org nobody shared counts as absent, also when its name would make a match ambiguous.
+        let mut matches: Vec<_> = self
             .source
             .orgs()
             .into_iter()
-            .find(|org| match wanted {
+            .filter(|org| org.home || policy.for_org(Some(&org.id)).enabled)
+            .filter(|org| match wanted {
                 None => org.home,
                 Some(wanted) => {
                     (!org.id.is_empty() && org.id.eq_ignore_ascii_case(wanted))
                         || org.name.to_lowercase() == wanted.to_lowercase()
                 }
             })
-            .ok_or_else(|| ORG_NOT_FOUND.to_owned())?;
-        let id = (!info.home).then(|| info.id.clone());
-        let policy = self.hub.policy().for_org(id.as_deref());
-        if id.is_some() && !policy.enabled {
-            return Err(ORG_NOT_FOUND.to_owned());
+            .collect();
+        if matches.len() > 1 {
+            return Err(ORG_AMBIGUOUS.to_owned());
         }
+        let info = matches.pop().ok_or_else(|| ORG_NOT_FOUND.to_owned())?;
+        let id = (!info.home).then(|| info.id.clone());
+        let policy = policy.for_org(id.as_deref());
         // Only an org the user shared gets this far, so naming it leaks nothing.
         if !info.loaded {
             return Err(format!(

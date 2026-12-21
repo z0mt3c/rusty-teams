@@ -49,6 +49,8 @@ const HOME_ORG: &str = "aaaaaaaa-0000-0000-0000-000000000001";
 const GUEST_ORG: &str = "bbbbbbbb-0000-0000-0000-000000000002";
 const GUEST_ORG_NAME: &str = "Contoso Guest";
 const GUEST_CHAT: &str = "19:guest@thread.v2";
+/// Another guest org under the same name, never opened.
+const TWIN_ORG: &str = "cccccccc-0000-0000-0000-000000000003";
 
 struct FakeSource {
     store: Arc<Store>,
@@ -72,6 +74,12 @@ impl TeamsSource for FakeSource {
                 name: GUEST_ORG_NAME.to_owned(),
                 home: false,
                 loaded: self.guest.is_some(),
+            },
+            OrgInfo {
+                id: TWIN_ORG.to_owned(),
+                name: GUEST_ORG_NAME.to_owned(),
+                home: false,
+                loaded: false,
             },
         ]
     }
@@ -3687,6 +3695,22 @@ async fn an_org_nobody_shared_looks_like_an_unknown_org() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["conversation_id"], ALLOWED_CHAT);
     assert!(events[0].get("org").is_none());
+}
+
+#[tokio::test]
+async fn a_name_two_shared_orgs_carry_needs_the_id() {
+    let harness = Harness::start_with_guest(Some(shared_guest(true)), true).await;
+    let client = harness.client().await;
+    let (is_error, body) = call(&client, "list_chats", json!({"org": GUEST_ORG_NAME})).await;
+    assert!(!is_error, "an unshared twin does not count: {body}");
+
+    let mut policy = harness.hub.saved_policy();
+    policy.orgs.insert(TWIN_ORG.to_owned(), shared_guest(true));
+    harness.hub.set_policy(policy);
+    let (is_error, text) = call(&client, "list_chats", json!({"org": GUEST_ORG_NAME})).await;
+    assert!(is_error && text.contains("ambiguous"), "{text}");
+    let (is_error, body) = call(&client, "list_chats", json!({"org": GUEST_ORG})).await;
+    assert!(!is_error, "{body}");
 }
 
 #[tokio::test]
