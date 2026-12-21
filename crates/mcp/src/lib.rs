@@ -27,7 +27,7 @@ pub use settings::{
 };
 pub use source::{
     BusySlot, CreatedMeeting, EncodedImage, FileInfo, ForwardedInfo, ImageInfo, ImageKind,
-    LinkInfo, Meeting, MeetingAttendee, MeetingDraft, MentionInfo, MessageExtras,
+    LinkInfo, Meeting, MeetingAttendee, MeetingDraft, MentionInfo, MessageExtras, OrgInfo,
     PersonAvailability, QuoteInfo, ReactionInfo, SourceError, SourceFuture, TeamsSource,
     Transcript, TranscriptTurn,
 };

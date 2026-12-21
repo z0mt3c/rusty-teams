@@ -128,6 +128,7 @@ pub fn install(home: Entity<AppState>, setup: GuestSetup, cx: &mut App) -> Entit
         _subscription: cx.subscribe(&home, LoadedOrgs::on_state_event),
     });
     cx.set_global(LoadedOrgsHandle(orgs.clone()));
+    crate::agent_api::set_orgs(home.read(cx).orgs.list.clone(), cx);
     if let Some(org) = start {
         orgs.update(cx, |orgs, cx| orgs.show(&org, None, cx));
     }
@@ -258,7 +259,9 @@ impl LoadedOrgs {
         });
         let state = self.setup.open_state(org, &self.home, cx);
         app_calendar_state::calendar(&state, cx);
+        crate::agent_api::register_org(&org.id, state.read(cx).store.clone(), cx);
         crate::agent_api::watch(&state, cx);
+        crate::agent_direct::install(state.clone(), cx);
         if self.setup.mode.demo {
             crate::demo::start_guest_session(&state, cx);
         }
@@ -394,6 +397,7 @@ impl LoadedOrgs {
             return false;
         };
         let guest = self.guests.remove(index);
+        crate::agent_api::forget_org(tenant_id, cx);
         guest
             .state
             .update(cx, |state, _| state.clear_call_presence());
@@ -459,6 +463,7 @@ impl LoadedOrgs {
             home.org_live_blocked.clone(),
             home.org_unread.clone(),
         );
+        crate::agent_api::set_orgs(list.clone(), cx);
         for guest in &self.guests {
             // A guest kept open for its call keeps its own org, so it still knows who it is.
             let mut list = list.clone();

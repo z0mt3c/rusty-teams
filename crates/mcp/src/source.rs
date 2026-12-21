@@ -200,15 +200,35 @@ pub struct EncodedImage {
     pub height: u32,
 }
 
+/// An org of the account. Guest orgs only have a cache once they were shown in this app run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgInfo {
+    /// Tenant id; empty for the home org while the account's org list is not known yet.
+    pub id: String,
+    pub name: String,
+    pub home: bool,
+    pub loaded: bool,
+}
+
+/// `org` is a guest org's tenant id; `None` is the home org.
 pub trait TeamsSource: Send + Sync + 'static {
-    fn store(&self) -> Result<Arc<Store>, SourceError>;
+    /// The home org first.
+    fn orgs(&self) -> Vec<OrgInfo>;
 
-    fn me_id(&self) -> Option<String>;
+    fn store(&self, org: Option<&str>) -> Result<Arc<Store>, SourceError>;
 
-    fn message_extras(&self, message: &MessageRecord, my_user_id: Option<&str>) -> MessageExtras;
+    fn me_id(&self, org: Option<&str>) -> Option<String>;
+
+    fn message_extras(
+        &self,
+        org: Option<&str>,
+        message: &MessageRecord,
+        my_user_id: Option<&str>,
+    ) -> MessageExtras;
 
     fn image<'a>(
         &'a self,
+        org: Option<&'a str>,
         message: &'a MessageRecord,
         image_id: &'a str,
         max_edge: u32,
@@ -228,43 +248,58 @@ pub trait TeamsSource: Send + Sync + 'static {
         ignore_case: bool,
     ) -> Vec<Vec<std::ops::Range<usize>>>;
 
-    fn refresh_recent(&self, conversation_ids: Vec<String>) -> SourceFuture<'_, ()>;
+    fn refresh_recent<'a>(
+        &'a self,
+        org: Option<&'a str>,
+        conversation_ids: Vec<String>,
+    ) -> SourceFuture<'a, ()>;
 
     /// The meetings that overlap `start..end`, including one that began before `start` or ends
     /// after `end`, as the Teams calendar view returns them. `list_meetings` relies on this to see
     /// the neighbours of a listed meeting.
-    fn calendar(
-        &self,
+    fn calendar<'a>(
+        &'a self,
+        _org: Option<&'a str>,
         _start: DateTime<Utc>,
         _end: DateTime<Utc>,
         _include_details: bool,
-    ) -> SourceFuture<'_, Vec<Meeting>> {
+    ) -> SourceFuture<'a, Vec<Meeting>> {
         Box::pin(async { Err(SourceError::Unsupported("calendar")) })
     }
 
-    fn transcript<'a>(&'a self, _meeting_chat_id: &'a str) -> SourceFuture<'a, Transcript> {
+    fn transcript<'a>(
+        &'a self,
+        _org: Option<&'a str>,
+        _meeting_chat_id: &'a str,
+    ) -> SourceFuture<'a, Transcript> {
         Box::pin(async { Err(SourceError::Unsupported("transcript")) })
     }
 
     /// The transcript of one recording of the meeting chat, when it has several.
     fn recording_transcript<'a>(
         &'a self,
+        _org: Option<&'a str>,
         _meeting_chat_id: &'a str,
         _recording: SavedRecording,
     ) -> SourceFuture<'a, Transcript> {
         Box::pin(async { Err(SourceError::Unsupported("transcript")) })
     }
 
-    fn availability(
-        &self,
+    fn availability<'a>(
+        &'a self,
+        _org: Option<&'a str>,
         _emails: Vec<String>,
         _start: DateTime<Utc>,
         _end: DateTime<Utc>,
-    ) -> SourceFuture<'_, Vec<PersonAvailability>> {
+    ) -> SourceFuture<'a, Vec<PersonAvailability>> {
         Box::pin(async { Err(SourceError::Unsupported("availability")) })
     }
 
-    fn create_meeting(&self, _draft: MeetingDraft) -> SourceFuture<'_, CreatedMeeting> {
+    fn create_meeting<'a>(
+        &'a self,
+        _org: Option<&'a str>,
+        _draft: MeetingDraft,
+    ) -> SourceFuture<'a, CreatedMeeting> {
         Box::pin(async { Err(SourceError::Unsupported("create_meeting")) })
     }
 }

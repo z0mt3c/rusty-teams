@@ -213,15 +213,9 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
 
 /// Follows one org: its session and the captions of its calls.
 pub fn watch(app: &Entity<AppState>, cx: &mut App) {
-    if let Some(engine) = app.read(cx).engine.clone() {
-        engine_ready(engine, cx);
-    }
+    follow_engine(app, cx);
     cx.subscribe(app, |app, event: &AppEvent, cx| match event {
-        AppEvent::EngineReady => {
-            if let Some(engine) = app.read(cx).engine.clone() {
-                engine_ready(engine, cx);
-            }
-        }
+        AppEvent::EngineReady => follow_engine(&app, cx),
         AppEvent::Caption(line) => note_caption(line, cx),
         AppEvent::CaptionsEnded { thread, call_id } => clear_captions(thread, *call_id, cx),
         _ => {}
@@ -229,13 +223,44 @@ pub fn watch(app: &Entity<AppState>, cx: &mut App) {
     .detach();
 }
 
-fn engine_ready(engine: Arc<Engine>, cx: &mut App) {
+fn follow_engine(app: &Entity<AppState>, cx: &mut App) {
+    let app = app.read(cx);
+    let Some(engine) = app.engine.clone() else {
+        return;
+    };
+    // A guest org's state has it as its active org; the home org's has none.
+    let org = app.orgs.active_guest().map(|org| org.id.clone());
+    engine_ready(org, engine, cx);
+}
+
+/// `org` is a guest org's tenant id, `None` the home org.
+fn engine_ready(org: Option<String>, engine: Arc<Engine>, cx: &mut App) {
     let Some(api) = handle(cx) else {
         return;
     };
     let api = api.read(cx);
-    if api.source.set_engine(engine.clone()) {
-        bridge::spawn_message_bridge(engine, api.hub.clone(), api.source.clone());
+    if api.source.set_engine(org.as_deref(), engine.clone()) {
+        bridge::spawn_message_bridge(engine, api.hub.clone(), api.source.clone(), org);
+    }
+}
+
+/// A guest org shown in this run: agents reach its cache, if the user shared it.
+pub fn register_org(org: &str, store: Arc<Store>, cx: &App) {
+    if let Some(api) = handle(cx) {
+        api.read(cx).source.add_org(org, store);
+    }
+}
+
+pub fn forget_org(org: &str, cx: &App) {
+    if let Some(api) = handle(cx) {
+        api.read(cx).source.remove_org(org);
+    }
+}
+
+/// The account's orgs, home included, for their names and `list_orgs`.
+pub fn set_orgs(list: Vec<app_base::orgs::Org>, cx: &App) {
+    if let Some(api) = handle(cx) {
+        api.read(cx).source.set_org_list(list);
     }
 }
 
@@ -298,7 +323,10 @@ pub fn chat_allowed(conversation_id: &str, cx: &App) -> bool {
         return false;
     };
     let api = api.read(cx);
-    let policy = api.hub.policy();
+    let policy = api
+        .hub
+        .policy()
+        .for_org(api.source.org_of(conversation_id).as_deref());
     policy.can_read_any_kind(conversation_id)
         && (policy.write || policy.granted.contains(conversation_id))
 }
@@ -309,9 +337,21 @@ pub fn allow_chat(conversation_id: &str, cx: &mut App) {
     };
     let conversation_id = conversation_id.to_owned();
     api.update(cx, |api, cx| {
-        let is_channel = api.store.channel(&conversation_id).ok().flatten().is_some();
+        let org = api.source.org_of(&conversation_id);
+        let is_channel = api
+            .source
+            .store_or_home(org.as_deref())
+            .channel(&conversation_id)
+            .ok()
+            .flatten()
+            .is_some();
         api.update_policy(
             move |policy| {
+                policy.enabled = true;
+                let policy = match org {
+                    Some(org) => policy.orgs.entry(org).or_default(),
+                    None => policy,
+                };
                 policy.enabled = true;
                 policy.write = true;
                 let access = if is_channel {
@@ -361,6 +401,7 @@ pub fn allow_free_writing(conversation_id: &str, minutes: u32, proposal: &Propos
     };
     let until = chrono::Utc::now() + chrono::Duration::minutes(i64::from(minutes));
     grant_free_writing_until(
+        proposal.org.clone(),
         conversation_id,
         until,
         Some(writer),
@@ -372,10 +413,12 @@ pub fn allow_free_writing(conversation_id: &str, minutes: u32, proposal: &Propos
 
 /// A write window the user opens from the chat menu: any agent, also in a chat not allowed in Settings > MCP.
 pub fn let_agents_write(conversation_id: &str, until: DateTime<chrono::Utc>, cx: &mut App) {
-    grant_free_writing_until(conversation_id, until, None, None, true, cx);
+    let org = handle(cx).and_then(|api| api.read(cx).source.org_of(conversation_id));
+    grant_free_writing_until(org, conversation_id, until, None, None, true, cx);
 }
 
 fn grant_free_writing_until(
+    org: Option<String>,
     conversation_id: &str,
     until: DateTime<chrono::Utc>,
     holder: Option<String>,
@@ -387,8 +430,14 @@ fn grant_free_writing_until(
         return;
     };
     api.update(cx, |api, cx| {
-        api.hub
-            .grant_free_writing(conversation_id, until, holder, agent, from_user);
+        api.hub.grant_free_writing(
+            org.as_deref(),
+            conversation_id,
+            until,
+            holder,
+            agent,
+            from_user,
+        );
         api.end_free_writing_at(conversation_id.to_owned(), until, cx);
         api.reconcile(cx);
         cx.notify();
@@ -528,11 +577,12 @@ pub fn begin_reaction_execution(proposal_id: &str, cx: &App) -> bool {
     handle(cx).is_some_and(|api| api.read(cx).hub.begin_reaction_execution(proposal_id))
 }
 
-pub fn begin_direct_reaction_execution(proposal_id: &str, cx: &App) -> bool {
+/// `store` is the cache of the org the change belongs to.
+pub fn begin_direct_reaction_execution(proposal_id: &str, store: &Store, cx: &App) -> bool {
     handle(cx).is_some_and(|api| {
         api.read(cx)
             .hub
-            .begin_direct_reaction_execution(proposal_id)
+            .begin_direct_reaction_execution(proposal_id, store)
     })
 }
 
@@ -691,13 +741,17 @@ pub fn fail_proposal(conversation_id: &str, reason: String, cx: &mut App) {
 
 pub fn user_typing(conversation_id: &str, cx: &App) {
     if let Some(api) = handle(cx) {
-        api.read(cx).hub.user_typing(conversation_id);
+        let api = api.read(cx);
+        let org = api.source.org_of(conversation_id);
+        api.hub.user_typing(org.as_deref(), conversation_id);
     }
 }
 
 pub fn user_sent(conversation_id: &str, cx: &App) {
     if let Some(api) = handle(cx) {
-        api.read(cx).hub.user_sent(conversation_id);
+        let api = api.read(cx);
+        let org = api.source.org_of(conversation_id);
+        api.hub.user_sent(org.as_deref(), conversation_id);
     }
 }
 
@@ -705,8 +759,11 @@ fn note_caption(line: &CaptionLine, cx: &App) {
     let Some(api) = handle(cx) else {
         return;
     };
-    let hub = &api.read(cx).hub;
-    let policy = hub.policy();
+    let api = api.read(cx);
+    let hub = &api.hub;
+    let policy = hub
+        .policy()
+        .for_org(api.source.org_of(&line.thread).as_deref());
     if policy.enabled && policy.transcripts {
         hub.push_call_caption(
             &line.thread,
@@ -736,8 +793,13 @@ fn forward_revision(hub: &AgentHub, revision: &mcp::Revision, cx: &mut Context<A
     if writer.as_deref() != Some(format!("session:{session_id}").as_str()) {
         return;
     }
+    let org = revision
+        .org
+        .as_ref()
+        .map(|org| format!(", org {org}"))
+        .unwrap_or_default();
     let prompt = format!(
-        "The user asked for changes to your draft in conversation {} (proposal {}): {}\nWrite the message again with write_message.",
+        "The user asked for changes to your draft in conversation {}{org} (proposal {}): {}\nWrite the message again with write_message.",
         revision.conversation_id, revision.proposal_id, revision.feedback
     );
     let step = tr_with(
@@ -924,7 +986,7 @@ impl AgentApi {
         }
         if let mcp::UiEvent::ReactionProposalChanged(reaction) = &event
             && let Some(excerpt) = pending::reacted_excerpt(
-                &self.store,
+                &self.source.store_or_home(reaction.org.as_deref()),
                 &reaction.conversation_id,
                 &reaction.message_id,
             )
@@ -936,7 +998,7 @@ impl AgentApi {
             &mut self.reactions,
             event,
             pictures,
-            &self.store,
+            &self.source,
         );
         let reactions = &self.reactions;
         self.reaction_excerpts

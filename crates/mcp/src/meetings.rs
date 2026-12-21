@@ -22,6 +22,8 @@ pub struct FindAvailabilityParams {
     pub start: DateTime<Utc>,
     /// End of the window, ISO 8601 with offset, at most 14 days after start.
     pub end: DateTime<Utc>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -38,6 +40,8 @@ pub struct CreateMeetingParams {
     pub description: Option<String>,
     /// Your session id, so the user can tell meetings of different sessions apart.
     pub session_id: Option<String>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 fn valid_email(address: &str) -> bool {
@@ -146,6 +150,7 @@ mod tests {
                 .collect(),
             description: Some("Agenda".to_owned()),
             session_id: None,
+            org: None,
         }
     }
 
@@ -183,6 +188,7 @@ mod tests {
             attendees: vec!["a@example.com".to_owned()],
             start,
             end: start + Duration::days(days),
+            org: None,
         };
         assert!(availability_request(&request(14)).is_ok());
         assert!(availability_request(&request(15)).is_err());

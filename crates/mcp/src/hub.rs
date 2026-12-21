@@ -94,6 +94,9 @@ pub struct Revision {
     /// The feedback reached a session rusty-teams started; not sent again after a restart.
     #[serde(default)]
     pub delivered: bool,
+    /// Guest org tenant id; `None` is the home org.
+    #[serde(default)]
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -104,6 +107,9 @@ pub struct FreeWriting {
     pub holder: Option<String>,
     #[serde(default)]
     pub from_user: bool,
+    /// Guest org tenant id; `None` is the home org.
+    #[serde(default)]
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +129,8 @@ pub struct Proposal {
     pub session_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub direct: bool,
+    /// Guest org tenant id; `None` is the home org.
+    pub org: Option<String>,
 }
 
 impl Proposal {
@@ -161,6 +169,7 @@ pub struct NewProposal {
     pub writer: Option<String>,
     pub session_id: Option<String>,
     pub direct: bool,
+    pub org: Option<String>,
 }
 
 /// What an agent wants to do with one existing message. One per message is pending at a time.
@@ -216,6 +225,8 @@ pub struct ReactionProposal {
     pub session_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub direct: bool,
+    /// Guest org tenant id; `None` is the home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -227,6 +238,7 @@ pub struct NewReactionProposal {
     pub writer: Option<String>,
     pub session_id: Option<String>,
     pub direct: bool,
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -464,6 +476,9 @@ impl EventKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Event {
     pub seq: u64,
+    /// Set for a guest org's event: the tenant id to pass as `org`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
     #[serde(flatten)]
     pub kind: EventKind,
     /// When the event was recorded, used by the MCP Events poll cursor.
@@ -799,6 +814,7 @@ impl AgentHub {
 
     pub fn grant_free_writing(
         &self,
+        org: Option<&str>,
         conversation_id: &str,
         until: DateTime<Utc>,
         holder: Option<String>,
@@ -813,11 +829,13 @@ impl AgentHub {
                 agent,
                 holder,
                 from_user,
+                org: org.map(str::to_owned),
             },
         );
         self.save_free_writing(&state);
         push_event(
             &mut state,
+            org,
             EventKind::FreeWritingChanged {
                 conversation_id: conversation_id.to_owned(),
                 until: Some(until),
@@ -834,9 +852,12 @@ impl AgentHub {
             return;
         };
         self.save_free_writing(&state);
-        let closes_access = removed.from_user && !state.policy.can_read_any_kind(conversation_id);
+        let org = removed.org.as_deref();
+        let closes_access =
+            removed.from_user && !state.policy.for_org(org).can_read_any_kind(conversation_id);
         push_event(
             &mut state,
+            org,
             EventKind::FreeWritingChanged {
                 conversation_id: conversation_id.to_owned(),
                 until: None,
@@ -847,8 +868,13 @@ impl AgentHub {
         self.wake.notify_waiters();
     }
 
-    pub fn needs_review(&self, conversation_id: &str, writer: Option<&str>) -> bool {
-        needs_review(&self.lock(), conversation_id, writer)
+    pub fn needs_review(
+        &self,
+        org: Option<&str>,
+        conversation_id: &str,
+        writer: Option<&str>,
+    ) -> bool {
+        needs_review(&self.lock(), org, conversation_id, writer)
     }
 
     pub fn pending_proposal(&self, conversation_id: &str) -> Option<Proposal> {
@@ -864,11 +890,12 @@ impl AgentHub {
             .collect()
     }
 
-    pub fn conversations_with_pending_reactions(&self) -> Vec<String> {
+    pub fn conversations_with_pending_reactions(&self, org: Option<&str>) -> Vec<String> {
         let mut conversations: Vec<String> = self
             .lock()
             .pending_reactions
             .values()
+            .filter(|reaction| reaction.org.as_deref() == org)
             .map(|reaction| reaction.conversation_id.clone())
             .collect();
         conversations.sort();
@@ -912,7 +939,11 @@ impl AgentHub {
         // The app may read files the agent itself may not, so the user sees them before they leave.
         let direct = new.direct
             && new.files.iter().all(|file| file.path.is_none())
-            && !self.needs_review(&new.conversation_id, new.writer.as_deref());
+            && !self.needs_review(
+                new.org.as_deref(),
+                &new.conversation_id,
+                new.writer.as_deref(),
+            );
         let proposal = Proposal {
             id: uuid::Uuid::new_v4().to_string(),
             conversation_id: new.conversation_id,
@@ -928,6 +959,7 @@ impl AgentHub {
             session_id: new.session_id,
             created_at: now_millis(),
             direct,
+            org: new.org,
         };
         if is_uploading(&self.lock(), &proposal.conversation_id) {
             return Err(UPLOAD_RUNNING.to_owned());
@@ -974,7 +1006,7 @@ impl AgentHub {
                 agent: proposal.agent.clone(),
                 session_id: proposal.session_id.clone(),
                 writer: proposal.writer.clone(),
-                org: None,
+                org: proposal.org.clone(),
                 created_at: proposal.created_at,
                 state: STORED_STATE.to_owned(),
                 resolved_at: None,
@@ -1017,6 +1049,7 @@ impl AgentHub {
         if let Some((revision, old_writer)) = replaced {
             push_event(
                 &mut state,
+                revision.org.as_deref(),
                 EventKind::ProposalResolved {
                     proposal_id: revision.proposal_id.clone(),
                     conversation_id: revision.conversation_id.clone(),
@@ -1035,6 +1068,7 @@ impl AgentHub {
                 writer: Some(old_writer),
                 agent: revision.agent,
                 session_id: revision.session_id,
+                org: revision.org,
             });
             self.save_outcomes(&state);
         }
@@ -1100,11 +1134,13 @@ impl AgentHub {
         };
         let was_direct = std::mem::take(&mut proposal.direct);
         let conversation_id = proposal.conversation_id.clone();
+        let org = proposal.org.clone();
         let was_uploading =
             state.uploading.remove(&conversation_id).as_deref() == Some(proposal_id);
         if was_direct || was_uploading {
             push_event(
                 &mut state,
+                org.as_deref(),
                 EventKind::ProposalHeld {
                     proposal_id: proposal_id.to_owned(),
                     conversation_id,
@@ -1209,6 +1245,7 @@ impl AgentHub {
             subject: proposal.subject.clone(),
             asked_at: now_millis(),
             delivered: false,
+            org: proposal.org.clone(),
         };
         state
             .revisions
@@ -1323,14 +1360,14 @@ impl AgentHub {
 
     /// Notes that these writers called in, and hands them what became of their earlier writes.
     pub fn take_outcomes(&self, writers: &[String]) -> Vec<UnseenOutcome> {
-        self.take_readable_outcomes(writers, |_, _| true)
+        self.take_readable_outcomes(writers, |_, _, _| true)
     }
 
     /// As `take_outcomes`, but only for conversations `readable` still allows by their actual kind.
     pub fn take_readable_outcomes(
         &self,
         writers: &[String],
-        readable: impl Fn(&AgentPolicy, &str) -> bool,
+        readable: impl Fn(Option<&str>, &AgentPolicy, &str) -> bool,
     ) -> Vec<UnseenOutcome> {
         let mut state = self.lock();
         let now = Instant::now();
@@ -1351,9 +1388,11 @@ impl AgentHub {
         state.outcomes.touch(writers, now);
         let policy = effective_policy(&state);
         let visible = state.outcomes.take(writers, |outcome| {
+            let org = outcome.org.as_deref();
+            let policy = policy.for_org(org);
             policy.enabled
                 && policy.can_read_any_kind(&outcome.conversation_id)
-                && readable(&policy, &outcome.conversation_id)
+                && readable(org, &policy, &outcome.conversation_id)
         });
         if !visible.is_empty() {
             self.save_outcomes(&state);
@@ -1424,7 +1463,12 @@ impl AgentHub {
         &self,
         new: NewReactionProposal,
     ) -> Result<ReactionProposal, String> {
-        let direct = new.direct && !self.needs_review(&new.conversation_id, new.writer.as_deref());
+        let direct = new.direct
+            && !self.needs_review(
+                new.org.as_deref(),
+                &new.conversation_id,
+                new.writer.as_deref(),
+            );
         let reaction = ReactionProposal {
             id: uuid::Uuid::new_v4().to_string(),
             conversation_id: new.conversation_id,
@@ -1435,6 +1479,7 @@ impl AgentHub {
             session_id: new.session_id,
             created_at: now_millis(),
             direct,
+            org: new.org,
         };
         let mut state = self.lock();
         let key = reaction_key(&reaction);
@@ -1455,7 +1500,6 @@ impl AgentHub {
                     agent: reaction.agent.clone(),
                     session_id: reaction.session_id.clone(),
                     writer: reaction.writer.clone(),
-                    org: None,
                     created_at: reaction.created_at,
                     state: PENDING_STATE.to_owned(),
                     resolved_at: None,
@@ -1474,6 +1518,7 @@ impl AgentHub {
                             .collect(),
                         _ => Vec::new(),
                     },
+                    org: reaction.org.clone(),
                 },
                 replaced,
             )
@@ -1512,7 +1557,8 @@ impl AgentHub {
             && state.executing_reactions.insert(reaction_id.to_owned())
     }
 
-    pub fn begin_direct_reaction_execution(&self, reaction_id: &str) -> bool {
+    /// `store` is the cache of the reaction's org.
+    pub fn begin_direct_reaction_execution(&self, reaction_id: &str, store: &Store) -> bool {
         let mut state = self.lock();
         let Some((key, reaction)) = state
             .pending_reactions
@@ -1524,15 +1570,19 @@ impl AgentHub {
         if state.executing_reactions.contains(reaction_id) {
             return false;
         }
-        let can_write = crate::tools::conversation_kind(&self.store, &reaction.conversation_id)
+        let org = reaction.org.as_deref();
+        let can_write = crate::tools::conversation_kind(store, &reaction.conversation_id)
             .ok()
             .flatten()
             .is_some_and(|kind| {
-                effective_policy(&state).can_write(kind, &reaction.conversation_id)
+                effective_policy(&state)
+                    .for_org(org)
+                    .can_write(kind, &reaction.conversation_id)
             });
         if !can_write
             || needs_review(
                 &state,
+                org,
                 &reaction.conversation_id,
                 reaction.writer.as_deref(),
             )
@@ -1600,15 +1650,19 @@ impl AgentHub {
 
     pub fn reaction_changed(
         &self,
+        org: Option<&str>,
         conversation_id: &str,
         message_id: &str,
         reactions: Vec<ReactionInfo>,
     ) {
-        self.push(EventKind::ReactionChanged {
-            conversation_id: conversation_id.to_owned(),
-            message_id: message_id.to_owned(),
-            reactions,
-        });
+        self.push(
+            org,
+            EventKind::ReactionChanged {
+                conversation_id: conversation_id.to_owned(),
+                message_id: message_id.to_owned(),
+                reactions,
+            },
+        );
     }
 
     pub fn push_caption(&self, conversation_id: &str, caption_id: &str, speaker: &str, text: &str) {
@@ -1667,21 +1721,28 @@ impl AgentHub {
         self.lock().captions.remove(conversation_id);
     }
 
-    pub fn user_typing(&self, conversation_id: &str) {
-        self.push(EventKind::UserTyping {
-            conversation_id: conversation_id.to_owned(),
-        });
+    pub fn user_typing(&self, org: Option<&str>, conversation_id: &str) {
+        self.push(
+            org,
+            EventKind::UserTyping {
+                conversation_id: conversation_id.to_owned(),
+            },
+        );
     }
 
-    pub fn user_sent(&self, conversation_id: &str) {
-        self.push(EventKind::UserSent {
-            conversation_id: conversation_id.to_owned(),
-        });
+    pub fn user_sent(&self, org: Option<&str>, conversation_id: &str) {
+        self.push(
+            org,
+            EventKind::UserSent {
+                conversation_id: conversation_id.to_owned(),
+            },
+        );
         self.stale_pending(conversation_id);
     }
 
     pub fn message_arrived(
         &self,
+        org: Option<&str>,
         conversation_id: &str,
         message_id: &str,
         sender_is_me: bool,
@@ -1699,6 +1760,7 @@ impl AgentHub {
             return;
         }
         self.push_at(
+            org,
             EventKind::NewMessage {
                 conversation_id: conversation_id.to_owned(),
                 message_id: message_id.to_owned(),
@@ -1742,7 +1804,9 @@ impl AgentHub {
                 event: event.clone(),
                 // Feedback addressed to another writer is hidden, not skipped: the scan must
                 // still move past it or an empty poll would report truncation forever.
-                visibility: if !revision_addressed_to(event, &state, writers) {
+                // This feed reads the home org's cache and policy, so a guest org's event stays out.
+                visibility: if event.org.is_some() || !revision_addressed_to(event, &state, writers)
+                {
                     EventVisibility::Hidden
                 } else {
                     match event.kind.visible_to_events(&self.store, &policy) {
@@ -1878,6 +1942,7 @@ impl AgentHub {
             let _ = self.store.delete_agent_meeting(proposal_id);
             push_event(
                 &mut state,
+                None,
                 EventKind::MeetingResolved {
                     proposal_id: proposal_id.to_owned(),
                     outcome,
@@ -1896,7 +1961,7 @@ impl AgentHub {
             .events
             .iter()
             .filter(|event| event.seq > cursor)
-            .filter(|event| event.kind.visible(&policy))
+            .filter(|event| event.kind.visible(&policy.for_org(event.org.as_deref())))
             .filter(|event| revision_addressed_to(event, &state, writers))
             .cloned()
             .collect();
@@ -1944,7 +2009,7 @@ impl AgentHub {
                 outcome,
             },
         };
-        push_event(state, event);
+        push_event(state, reaction.org.as_deref(), event);
         let writer = scoped_writer(
             state,
             reaction.writer.as_deref(),
@@ -1971,6 +2036,7 @@ impl AgentHub {
             writer,
             agent: reaction.agent.clone(),
             session_id: reaction.session_id.clone(),
+            org: reaction.org.clone(),
         });
         self.save_outcomes(state);
     }
@@ -2003,6 +2069,7 @@ impl AgentHub {
     ) {
         push_event(
             state,
+            proposal.org.as_deref(),
             EventKind::ProposalResolved {
                 proposal_id: proposal.id.clone(),
                 conversation_id: proposal.conversation_id.clone(),
@@ -2028,17 +2095,18 @@ impl AgentHub {
             writer,
             agent: proposal.agent.clone(),
             session_id: proposal.session_id.clone(),
+            org: proposal.org.clone(),
         });
         self.save_outcomes(state);
     }
 
-    fn push(&self, kind: EventKind) {
-        push_event(&mut self.lock(), kind);
+    fn push(&self, org: Option<&str>, kind: EventKind) {
+        push_event(&mut self.lock(), org, kind);
         self.wake.notify_waiters();
     }
 
-    fn push_at(&self, kind: EventKind, at: DateTime<Utc>) {
-        push_event_at(&mut self.lock(), kind, at);
+    fn push_at(&self, org: Option<&str>, kind: EventKind, at: DateTime<Utc>) {
+        push_event_at(&mut self.lock(), org, kind, at);
         self.wake.notify_waiters();
     }
 
@@ -2081,8 +2149,15 @@ fn may_upload(state: &HubState, proposal: &Proposal, target: store::OutboxTarget
         .get(conversation_id)
         .is_some_and(|current| current.id == proposal.id)
         && (!proposal.direct
-            || (effective_policy(state).can_write(kind, conversation_id)
-                && !needs_review(state, conversation_id, proposal.writer.as_deref())))
+            || (effective_policy(state)
+                .for_org(proposal.org.as_deref())
+                .can_write(kind, conversation_id)
+                && !needs_review(
+                    state,
+                    proposal.org.as_deref(),
+                    conversation_id,
+                    proposal.writer.as_deref(),
+                )))
 }
 
 fn effective_policy(state: &HubState) -> AgentPolicy {
@@ -2112,24 +2187,30 @@ fn now_millis() -> DateTime<Utc> {
     DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap_or_default()
 }
 
-fn push_event(state: &mut HubState, kind: EventKind) {
-    push_event_at(state, kind, Utc::now());
+fn push_event(state: &mut HubState, org: Option<&str>, kind: EventKind) {
+    push_event_at(state, org, kind, Utc::now());
 }
 
-fn push_event_at(state: &mut HubState, kind: EventKind, at: DateTime<Utc>) {
+fn push_event_at(state: &mut HubState, org: Option<&str>, kind: EventKind, at: DateTime<Utc>) {
     state.last_seq += 1;
     if state.events.len() == EVENT_CAPACITY {
         state.events.pop_front();
     }
     state.events.push_back(Event {
         seq: state.last_seq,
+        org: org.map(str::to_owned),
         kind,
         at,
         id: uuid::Uuid::new_v4().simple().to_string(),
     });
 }
 
-fn needs_review(state: &HubState, conversation_id: &str, writer: Option<&str>) -> bool {
+fn needs_review(
+    state: &HubState,
+    org: Option<&str>,
+    conversation_id: &str,
+    writer: Option<&str>,
+) -> bool {
     let granted = state
         .free_writing
         .get(conversation_id)
@@ -2137,7 +2218,7 @@ fn needs_review(state: &HubState, conversation_id: &str, writer: Option<&str>) -
             grant.until > Utc::now()
                 && (grant.holder.is_none() || grant.holder.as_deref() == writer)
         });
-    state.policy.review && !granted
+    state.policy.for_org(org).review && !granted
 }
 
 fn reaction_key(reaction: &ReactionProposal) -> (String, String) {
@@ -2166,6 +2247,7 @@ fn reaction_from_record(record: AgentReactionRecord) -> ReactionProposal {
         session_id: record.session_id,
         created_at: record.created_at,
         direct: false,
+        org: record.org,
     }
 }
 
@@ -2280,6 +2362,7 @@ fn proposal_from_record(record: AgentProposalRecord) -> Proposal {
         session_id: record.session_id,
         created_at: record.created_at,
         direct: false,
+        org: record.org,
     }
 }
 
@@ -2368,6 +2451,7 @@ mod tests {
             }])
             .unwrap();
         hub.grant_free_writing(
+            None,
             "c1",
             Utc::now() + chrono::Duration::minutes(1),
             None,
@@ -2383,13 +2467,68 @@ mod tests {
         };
         let direct = hub.add_reaction_proposal(make_change()).unwrap();
         assert!(direct.direct);
-        assert!(hub.begin_direct_reaction_execution(&direct.id));
+        assert!(hub.begin_direct_reaction_execution(&direct.id, &store));
         hub.release_reaction_execution(&direct.id);
 
         hub.stop_free_writing("c1");
-        assert!(!hub.begin_direct_reaction_execution(&direct.id));
+        assert!(!hub.begin_direct_reaction_execution(&direct.id, &store));
         assert!(!hub.pending_reactions("c1")[0].direct);
         assert!(hub.begin_reaction_execution(&direct.id));
+    }
+
+    #[tokio::test]
+    async fn a_guest_orgs_events_and_review_follow_that_orgs_permissions() {
+        const GUEST: &str = "tenant-b";
+        let (hub, _ui, home_store) = hub_with(open_policy());
+        hub.message_arrived(Some(GUEST), "g1", "m1", false, Utc::now(), None, "hi");
+        hub.message_arrived(None, "c1", "m2", false, Utc::now(), None, "hello");
+        let (events, _) = hub.wait_events(Some(0), SHORT).await;
+        let orgs: Vec<_> = events.iter().map(|event| event.org.as_deref()).collect();
+        assert_eq!(orgs, [None], "an org nobody shared stays invisible");
+        assert!(hub.needs_review(Some(GUEST), "g1", None));
+
+        let mut policy = open_policy();
+        policy.orgs.insert(
+            GUEST.to_owned(),
+            AgentPolicy {
+                enabled: true,
+                review: false,
+                ..open_policy()
+            },
+        );
+        hub.set_policy(policy);
+        let (events, _) = hub.wait_events(Some(0), SHORT).await;
+        let guest = events.iter().find(|event| event.org.is_some()).unwrap();
+        let shown = serde_json::to_value(guest).unwrap();
+        assert_eq!(shown["org"], GUEST);
+        assert_eq!(shown["conversation_id"], "g1");
+        assert!(!hub.needs_review(Some(GUEST), "g1", None));
+        assert!(hub.needs_review(None, "c1", None));
+
+        let guest_store = Store::open_in_memory().unwrap();
+        guest_store
+            .upsert_chats(&[store::ChatRecord {
+                id: "g1".to_owned(),
+                ..store::ChatRecord::default()
+            }])
+            .unwrap();
+        let change = hub
+            .add_reaction_proposal(NewReactionProposal {
+                conversation_id: "g1".to_owned(),
+                message_id: "m1".to_owned(),
+                action: MessageAction::Delete,
+                direct: true,
+                org: Some(GUEST.to_owned()),
+                ..NewReactionProposal::default()
+            })
+            .unwrap();
+        assert!(change.direct);
+        assert!(hub.begin_direct_reaction_execution(&change.id, &guest_store));
+        hub.release_reaction_execution(&change.id);
+        assert!(
+            !hub.begin_direct_reaction_execution(&change.id, &home_store),
+            "the guest chat is not in the home cache"
+        );
     }
 
     #[test]
@@ -2486,28 +2625,30 @@ mod tests {
     fn a_free_writing_window_skips_review_until_it_ends_or_stops() {
         let (hub, _receiver, _store) = hub_with(open_policy());
         let claude = Some("connection:one");
-        assert!(hub.needs_review("c1", claude));
+        assert!(hub.needs_review(None, "c1", claude));
         hub.grant_free_writing(
+            None,
             "c1",
             Utc::now() + chrono::Duration::minutes(15),
             Some("connection:one".to_owned()),
             Some("claude".to_owned()),
             false,
         );
-        assert!(!hub.needs_review("c1", claude));
-        assert!(hub.needs_review("c1", Some("connection:two")));
-        assert!(hub.needs_review("c1", None));
-        assert!(hub.needs_review("c2", claude));
+        assert!(!hub.needs_review(None, "c1", claude));
+        assert!(hub.needs_review(None, "c1", Some("connection:two")));
+        assert!(hub.needs_review(None, "c1", None));
+        assert!(hub.needs_review(None, "c2", claude));
         hub.stop_free_writing("c1");
-        assert!(hub.needs_review("c1", claude));
+        assert!(hub.needs_review(None, "c1", claude));
         hub.grant_free_writing(
+            None,
             "c1",
             Utc::now() - chrono::Duration::seconds(1),
             None,
             None,
             false,
         );
-        assert!(hub.needs_review("c1", claude));
+        assert!(hub.needs_review(None, "c1", claude));
         let kinds: Vec<Option<DateTime<Utc>>> = hub
             .events_after(0, None)
             .0
@@ -2552,10 +2693,17 @@ mod tests {
             ..AgentPolicy::default()
         });
         let until = Utc::now() + chrono::Duration::minutes(15);
-        hub.grant_free_writing("c1", until, None, None, true);
-        hub.grant_free_writing("c2", until, Some("session:run".into()), None, false);
-        hub.grant_free_writing("c3", until, Some("connection:gone".into()), None, false);
-        hub.grant_free_writing("c4", until, None, None, false);
+        hub.grant_free_writing(None, "c1", until, None, None, true);
+        hub.grant_free_writing(None, "c2", until, Some("session:run".into()), None, false);
+        hub.grant_free_writing(
+            None,
+            "c3",
+            until,
+            Some("connection:gone".into()),
+            None,
+            false,
+        );
+        hub.grant_free_writing(None, "c4", until, None, None, false);
         assert_eq!(hub.free_until_for("c2", &["connection:other".into()]), None);
         assert_eq!(
             hub.free_until_for("c2", &["session:run".into()]),
@@ -2593,6 +2741,7 @@ mod tests {
             ..open_policy()
         });
         hub.grant_free_writing(
+            None,
             "c1",
             Utc::now() + chrono::Duration::minutes(15),
             None,
@@ -2616,6 +2765,7 @@ mod tests {
             ..open_policy()
         });
         hub.grant_free_writing(
+            None,
             "c1",
             Utc::now() + chrono::Duration::minutes(15),
             None,
@@ -2635,6 +2785,7 @@ mod tests {
             ..open_policy()
         });
         hub.grant_free_writing(
+            None,
             "c1",
             Utc::now() + chrono::Duration::minutes(15),
             None,
@@ -2751,8 +2902,11 @@ mod tests {
         let proposal = write_as(&hub, "c1", "connection:a");
         assert!(hub.resolve(&proposal.id, Outcome::Sent));
         let mine = ["connection:a".to_owned()];
-        assert!(hub.take_readable_outcomes(&mine, |_, _| false).is_empty());
-        assert_eq!(hub.take_readable_outcomes(&mine, |_, _| true).len(), 1);
+        assert!(
+            hub.take_readable_outcomes(&mine, |_, _, _| false)
+                .is_empty()
+        );
+        assert_eq!(hub.take_readable_outcomes(&mine, |_, _, _| true).len(), 1);
     }
 
     #[test]
@@ -2925,13 +3079,13 @@ mod tests {
         let (hub, mut ui, _store) = hub_with(open_policy());
         let stale = propose(&hub, "c1", "hi");
         ui.try_recv().unwrap();
-        hub.user_sent("c1");
+        hub.user_sent(None, "c1");
         assert!(hub.pending_proposal("c1").is_none());
         assert_eq!(ui.try_recv().unwrap(), UiEvent::ProposalStale(stale));
         propose(&hub, "c2", "yo");
-        hub.message_arrived("c2", "m1", false, Utc::now(), None, "other");
+        hub.message_arrived(None, "c2", "m1", false, Utc::now(), None, "other");
         assert!(hub.pending_proposal("c2").is_some());
-        hub.message_arrived("c2", "m2", true, Utc::now(), None, "mine");
+        hub.message_arrived(None, "c2", "m2", true, Utc::now(), None, "mine");
         assert!(hub.pending_proposal("c2").is_none());
     }
 
@@ -2967,6 +3121,7 @@ mod tests {
     fn a_direct_upload_stops_when_the_write_window_closes_or_the_draft_changes() {
         let (hub, _ui, _store) = hub_with(open_policy());
         hub.grant_free_writing(
+            None,
             "c1",
             Utc::now() + chrono::Duration::minutes(5),
             None,
@@ -3025,8 +3180,8 @@ mod tests {
         assert!(hub.add_proposal(next()).unwrap_err().contains("uploading"));
         assert!(hub.begin_upload(&report));
         assert!(hub.add_proposal(next()).unwrap_err().contains("uploading"));
-        hub.user_sent("c1");
-        hub.message_arrived("c1", "m1", true, Utc::now(), None, "mine");
+        hub.user_sent(None, "c1");
+        hub.message_arrived(None, "c1", "m1", true, Utc::now(), None, "mine");
         assert_eq!(hub.pending_proposal("c1"), Some(report.clone()));
         assert!(hub.may_upload(&report, store::OutboxTarget::Flat));
         assert!(ui.try_recv().is_err());
@@ -3178,7 +3333,7 @@ mod tests {
         assert!(message.direct);
         ui.try_recv().unwrap();
         hub.hold(&message.id);
-        hub.user_sent("c1");
+        hub.user_sent(None, "c1");
         let UiEvent::ProposalStale(stale) = ui.try_recv().unwrap() else {
             panic!("the message is outdated");
         };
@@ -3274,11 +3429,11 @@ mod tests {
     #[tokio::test]
     async fn waiting_without_a_cursor_only_sees_new_events() {
         let (hub, _ui, _store) = hub_with(open_policy());
-        hub.user_typing("c1");
+        hub.user_typing(None, "c1");
         let (events, next) = hub.wait_events(None, SHORT).await;
         assert!(events.is_empty());
         assert_eq!(next, 1);
-        hub.user_typing("c1");
+        hub.user_typing(None, "c1");
         let (events, next) = hub.wait_events(Some(next), SHORT).await;
         assert_eq!(events.len(), 1);
         assert_eq!(next, 2);
@@ -3287,7 +3442,7 @@ mod tests {
     #[tokio::test]
     async fn a_cursor_from_before_a_restart_starts_over() {
         let (hub, _ui, _store) = hub_with(open_policy());
-        hub.user_typing("c1");
+        hub.user_typing(None, "c1");
         let (events, next) = hub.wait_events(Some(500), SHORT).await;
         assert_eq!(events.len(), 1);
         assert_eq!(next, 1);
@@ -3302,6 +3457,7 @@ mod tests {
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
         hub.message_arrived(
+            None,
             "c1",
             "m1",
             false,
@@ -3322,8 +3478,8 @@ mod tests {
             ..open_policy()
         };
         let (hub, _ui, _store) = hub_with(policy);
-        hub.user_typing("c1");
-        hub.user_typing("c2");
+        hub.user_typing(None, "c1");
+        hub.user_typing(None, "c2");
         let (events, next) = hub.wait_events(Some(0), SHORT).await;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind.conversation_id(), "c1");
@@ -3336,7 +3492,7 @@ mod tests {
     fn the_ring_buffer_drops_the_oldest_events() {
         let (hub, _ui, _store) = hub_with(open_policy());
         for _ in 0..EVENT_CAPACITY + 5 {
-            hub.user_typing("c1");
+            hub.user_typing(None, "c1");
         }
         let state = hub.lock();
         assert_eq!(state.events.len(), EVENT_CAPACITY);
@@ -3491,7 +3647,7 @@ mod tests {
         assert_eq!(count(&superseded), 0);
         assert_eq!(count(&current), 1);
 
-        hub.user_sent("c2");
+        hub.user_sent(None, "c2");
         assert_eq!(count(&current), 0);
     }
 
@@ -3520,6 +3676,7 @@ mod tests {
                 created_at: now_millis(),
                 state: "sent".to_owned(),
                 resolved_at: None,
+                org: None,
             })
             .unwrap();
         assert_eq!(store.agent_proposal_image_count("old").unwrap(), 1);

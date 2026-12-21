@@ -592,6 +592,7 @@ fn a_long_draft_scrolls_in_an_open_chat_and_channel(cx: &mut TestAppContext) {
                 images: vec![picture.clone(), picture.clone()],
                 agent: Some("claude".to_owned()),
                 writer: None,
+                org: None,
                 session_id: None,
                 created_at: Utc::now(),
                 state: "pending".to_owned(),

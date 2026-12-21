@@ -25,6 +25,9 @@ pub struct UnseenOutcome {
     pub agent: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Guest org tenant id; `None` is the home org.
+    #[serde(default)]
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +58,9 @@ impl UnseenOutcome {
         event["outcome"] = json!(self.outcome);
         if let Some(feedback) = &self.feedback {
             event["feedback"] = json!(feedback);
+        }
+        if let Some(org) = &self.org {
+            event["org"] = json!(org);
         }
         event
     }
@@ -160,6 +166,7 @@ mod tests {
             writer: writer.map(str::to_owned),
             agent: agent.map(str::to_owned),
             session_id: None,
+            org: None,
         }
     }
 

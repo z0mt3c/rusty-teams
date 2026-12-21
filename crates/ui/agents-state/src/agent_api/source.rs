@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use app_base::orgs::Org;
 use chatsvc::{
     Attendee, Calendar, CalendarEvent, NewEvent, Repeat, ResponseType, ShowAs, Transcripts,
     apply_event_details, strip_html, truncate_preview,
@@ -10,7 +11,8 @@ use chrono::{DateTime, Utc};
 use futures_util::{StreamExt as _, stream};
 use mcp::{
     BusySlot, CreatedMeeting, EncodedImage, Meeting, MeetingAttendee, MeetingDraft, MessageExtras,
-    PersonAvailability, SourceError, SourceFuture, TeamsSource, Transcript, TranscriptTurn,
+    OrgInfo, PersonAvailability, SourceError, SourceFuture, TeamsSource, Transcript,
+    TranscriptTurn,
 };
 use serde_json::Value;
 use store::{MessageRecord, SavedRecording, Store};
@@ -23,32 +25,123 @@ use crate::backend::Engine;
 /// Meeting details asked for at the same time: a busy two months can hold hundreds.
 const DETAIL_REQUESTS: usize = 6;
 const IMAGE_WAIT: Duration = Duration::from_secs(10);
-const GUEST_ORG_NO_CALENDAR: &str = "the calendar is not available while a guest org is open";
+const GUEST_ORG_NO_CALENDAR: &str = "a guest org has no calendar in rusty-teams, use the home org";
+const ORG_NOT_OPEN: &str = "this org is not open in rusty-teams";
 
+/// The orgs agents can reach: the home org from the start, a guest org once it was shown.
 pub struct AppSource {
+    orgs: Mutex<Orgs>,
+}
+
+#[derive(Default)]
+struct Orgs {
+    /// The account's orgs as the home org lists them, home included.
+    list: Vec<Org>,
+    loaded: Vec<LoadedOrg>,
+}
+
+struct LoadedOrg {
+    /// `None` for the home org.
+    id: Option<String>,
     store: Arc<Store>,
-    engine: OnceLock<Arc<Engine>>,
+    engine: Option<Arc<Engine>>,
 }
 
 impl AppSource {
-    pub fn new(store: Arc<Store>) -> Self {
+    pub fn new(home: Arc<Store>) -> Self {
         AppSource {
-            store,
-            engine: OnceLock::new(),
+            orgs: Mutex::new(Orgs {
+                list: Vec::new(),
+                loaded: vec![LoadedOrg {
+                    id: None,
+                    store: home,
+                    engine: None,
+                }],
+            }),
         }
     }
 
-    pub fn set_engine(&self, engine: Arc<Engine>) -> bool {
-        self.engine.set(engine).is_ok()
+    fn lock(&self) -> std::sync::MutexGuard<'_, Orgs> {
+        self.orgs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn engine(&self) -> Result<&Arc<Engine>, SourceError> {
-        self.engine.get().ok_or(SourceError::NotConnected)
+    pub fn set_org_list(&self, list: Vec<Org>) {
+        self.lock().list = list;
     }
 
-    /// The Outlook calendar of the open org. A guest has no mailbox there, so a guest org has none.
-    fn calendar_api(&self) -> Result<Calendar, SourceError> {
-        let session = self.engine()?.remote().session();
+    pub fn add_org(&self, org: &str, store: Arc<Store>) {
+        let mut orgs = self.lock();
+        orgs.loaded
+            .retain(|loaded| loaded.id.as_deref() != Some(org));
+        orgs.loaded.push(LoadedOrg {
+            id: Some(org.to_owned()),
+            store,
+            engine: None,
+        });
+    }
+
+    pub fn remove_org(&self, org: &str) {
+        self.lock()
+            .loaded
+            .retain(|loaded| loaded.id.as_deref() != Some(org));
+    }
+
+    /// The engine of each org: true for its first one, which gets the message bridge.
+    pub fn set_engine(&self, org: Option<&str>, engine: Arc<Engine>) -> bool {
+        let mut orgs = self.lock();
+        let Some(loaded) = orgs
+            .loaded
+            .iter_mut()
+            .find(|loaded| loaded.id.as_deref() == org)
+        else {
+            return false;
+        };
+        loaded.engine.replace(engine).is_none()
+    }
+
+    /// The org whose cache holds the conversation, the home org first; `None` also when none does.
+    pub fn org_of(&self, conversation_id: &str) -> Option<String> {
+        let loaded: Vec<(Option<String>, Arc<Store>)> = self
+            .lock()
+            .loaded
+            .iter()
+            .map(|loaded| (loaded.id.clone(), loaded.store.clone()))
+            .collect();
+        loaded
+            .into_iter()
+            .find(|(_, store)| {
+                store.chat(conversation_id).ok().flatten().is_some()
+                    || store.channel(conversation_id).ok().flatten().is_some()
+            })
+            .and_then(|(org, _)| org)
+    }
+
+    /// The org's cache, else the home org's.
+    pub fn store_or_home(&self, org: Option<&str>) -> Arc<Store> {
+        let orgs = self.lock();
+        orgs.loaded
+            .iter()
+            .find(|loaded| loaded.id.as_deref() == org)
+            .unwrap_or(&orgs.loaded[0])
+            .store
+            .clone()
+    }
+
+    fn engine(&self, org: Option<&str>) -> Result<Arc<Engine>, SourceError> {
+        self.lock()
+            .loaded
+            .iter()
+            .find(|loaded| loaded.id.as_deref() == org)
+            .and_then(|loaded| loaded.engine.clone())
+            .ok_or(SourceError::NotConnected)
+    }
+
+    /// The Outlook calendar of the org. A guest has no mailbox there, so a guest org has none.
+    fn calendar_api(&self, org: Option<&str>) -> Result<Calendar, SourceError> {
+        let engine = self.engine(org)?;
+        let session = engine.remote().session();
         if session.tenant().is_some() {
             return Err(SourceError::Failed(GUEST_ORG_NO_CALENDAR.to_owned()));
         }
@@ -57,15 +150,47 @@ impl AppSource {
 }
 
 impl TeamsSource for AppSource {
-    fn store(&self) -> Result<Arc<Store>, SourceError> {
-        Ok(self.store.clone())
+    fn orgs(&self) -> Vec<OrgInfo> {
+        let orgs = self.lock();
+        let home = orgs.list.iter().find(|org| !org.guest);
+        let home = OrgInfo {
+            id: home.map(|org| org.id.clone()).unwrap_or_default(),
+            name: home.map(|org| org.name.clone()).unwrap_or_default(),
+            home: true,
+            loaded: true,
+        };
+        let guests = orgs.list.iter().filter(|org| org.guest).map(|org| OrgInfo {
+            id: org.id.clone(),
+            name: org.name.clone(),
+            home: false,
+            loaded: orgs
+                .loaded
+                .iter()
+                .any(|loaded| loaded.id.as_deref() == Some(org.id.as_str())),
+        });
+        std::iter::once(home).chain(guests).collect()
     }
 
-    fn me_id(&self) -> Option<String> {
-        crate::data::me(&self.store).map(|person| person.user_id)
+    fn store(&self, org: Option<&str>) -> Result<Arc<Store>, SourceError> {
+        self.lock()
+            .loaded
+            .iter()
+            .find(|loaded| loaded.id.as_deref() == org)
+            .map(|loaded| loaded.store.clone())
+            .ok_or_else(|| SourceError::Failed(ORG_NOT_OPEN.to_owned()))
     }
 
-    fn message_extras(&self, message: &MessageRecord, my_user_id: Option<&str>) -> MessageExtras {
+    fn me_id(&self, org: Option<&str>) -> Option<String> {
+        let store = self.store(org).ok()?;
+        crate::data::me(&store).map(|person| person.user_id)
+    }
+
+    fn message_extras(
+        &self,
+        org: Option<&str>,
+        message: &MessageRecord,
+        my_user_id: Option<&str>,
+    ) -> MessageExtras {
         let mut extras = message_extras(message, my_user_id);
         let unnamed: Vec<String> = extras
             .forwarded
@@ -73,7 +198,7 @@ impl TeamsSource for AppSource {
             .filter(|forward| forward.sender.is_none())
             .filter_map(|forward| forward.sender_id.clone())
             .collect();
-        let names = crate::people::stored_names(&self.store, &unnamed);
+        let names = crate::people::stored_names(&self.store_or_home(org), &unnamed);
         for forward in &mut extras.forwarded {
             if forward.sender.is_none() {
                 forward.sender = forward
@@ -112,12 +237,13 @@ impl TeamsSource for AppSource {
 
     fn image<'a>(
         &'a self,
+        org: Option<&'a str>,
         message: &'a MessageRecord,
         image_id: &'a str,
         max_edge: u32,
     ) -> SourceFuture<'a, EncodedImage> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(org)?;
             let image = teams_core::images(message)
                 .into_iter()
                 .find(|image| image.id == image_id)
@@ -158,9 +284,13 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn refresh_recent(&self, conversation_ids: Vec<String>) -> SourceFuture<'_, ()> {
+    fn refresh_recent<'a>(
+        &'a self,
+        org: Option<&'a str>,
+        conversation_ids: Vec<String>,
+    ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(org)?;
             for conversation_id in conversation_ids {
                 let _ = engine.fetch_newer(&conversation_id).await;
             }
@@ -168,14 +298,15 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn calendar(
-        &self,
+    fn calendar<'a>(
+        &'a self,
+        org: Option<&'a str>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         include_details: bool,
-    ) -> SourceFuture<'_, Vec<Meeting>> {
+    ) -> SourceFuture<'a, Vec<Meeting>> {
         Box::pin(async move {
-            let calendar = self.calendar_api()?;
+            let calendar = self.calendar_api(org)?;
             let mut events = calendar
                 .calendar_view(start, end)
                 .await
@@ -224,15 +355,16 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn availability(
-        &self,
+    fn availability<'a>(
+        &'a self,
+        org: Option<&'a str>,
         emails: Vec<String>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> SourceFuture<'_, Vec<PersonAvailability>> {
+    ) -> SourceFuture<'a, Vec<PersonAvailability>> {
         Box::pin(async move {
             let schedules = self
-                .calendar_api()?
+                .calendar_api(org)?
                 .schedules(&emails, start, end)
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))?;
@@ -255,10 +387,14 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn create_meeting(&self, draft: MeetingDraft) -> SourceFuture<'_, CreatedMeeting> {
+    fn create_meeting<'a>(
+        &'a self,
+        org: Option<&'a str>,
+        draft: MeetingDraft,
+    ) -> SourceFuture<'a, CreatedMeeting> {
         Box::pin(async move {
-            let calendar = self.calendar_api()?;
-            let engine = self.engine()?;
+            let calendar = self.calendar_api(org)?;
+            let engine = self.engine(org)?;
             let mut names = Vec::with_capacity(draft.attendees.len());
             for address in &draft.attendees {
                 let users = engine.search_people(address).await.unwrap_or_default();
@@ -274,9 +410,13 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn transcript<'a>(&'a self, meeting_chat_id: &'a str) -> SourceFuture<'a, Transcript> {
+    fn transcript<'a>(
+        &'a self,
+        org: Option<&'a str>,
+        meeting_chat_id: &'a str,
+    ) -> SourceFuture<'a, Transcript> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(org)?;
             let transcript = Transcripts::new(engine.remote().session())
                 .for_meeting_chat(meeting_chat_id)
                 .await
@@ -287,11 +427,12 @@ impl TeamsSource for AppSource {
 
     fn recording_transcript<'a>(
         &'a self,
+        org: Option<&'a str>,
         meeting_chat_id: &'a str,
         recording: SavedRecording,
     ) -> SourceFuture<'a, Transcript> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(org)?;
             let transcript = Transcripts::new(engine.remote().session())
                 .for_chat_recording(meeting_chat_id, &recording.message_id)
                 .await
@@ -450,6 +591,45 @@ mod tests {
         assert_eq!(bare.is_series_master, None);
         assert_eq!(bare.cancelled, None);
         assert!(bare.attendees.is_empty());
+    }
+
+    #[test]
+    fn each_org_has_its_own_cache_and_a_guest_counts_once_it_is_open() {
+        let org = |id: &str, name: &str, guest: bool| app_base::orgs::Org {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            guest,
+            member: false,
+        };
+        let home = Arc::new(Store::open_in_memory().unwrap());
+        let guest = Arc::new(Store::open_in_memory().unwrap());
+        guest
+            .upsert_chats(&[store::ChatRecord {
+                id: "19:g@thread.v2".to_owned(),
+                ..store::ChatRecord::default()
+            }])
+            .unwrap();
+        let source = AppSource::new(home.clone());
+        source.set_org_list(vec![
+            org("home-id", "Home", false),
+            org("guest-id", "Guest", true),
+        ]);
+        let orgs = source.orgs();
+        assert_eq!((orgs[0].id.as_str(), orgs[0].home), ("home-id", true));
+        assert_eq!((orgs[1].id.as_str(), orgs[1].loaded), ("guest-id", false));
+        assert!(source.store(Some("guest-id")).is_err());
+        assert_eq!(source.org_of("19:g@thread.v2"), None);
+
+        source.add_org("guest-id", guest.clone());
+        assert!(source.orgs()[1].loaded);
+        assert!(Arc::ptr_eq(
+            &source.store(Some("guest-id")).unwrap(),
+            &guest
+        ));
+        assert!(Arc::ptr_eq(&source.store(None).unwrap(), &home));
+        assert_eq!(source.org_of("19:g@thread.v2").as_deref(), Some("guest-id"));
+        source.remove_org("guest-id");
+        assert!(!source.orgs()[1].loaded);
     }
 
     #[test]

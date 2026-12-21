@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const DEFAULT_PORT: u16 = 40615;
 
@@ -41,6 +41,9 @@ pub struct AgentPolicy {
     pub meetings: bool,
     /// Conversations with a running write window: readable and writable while it lasts.
     pub granted: BTreeSet<String>,
+    /// Guest orgs by tenant id. The fields above are the home org's; in an entry here `enabled`
+    /// shares that org with agents, and `port`, `granted` and `orgs` are not used.
+    pub orgs: BTreeMap<String, AgentPolicy>,
 }
 
 impl Default for AgentPolicy {
@@ -57,11 +60,31 @@ impl Default for AgentPolicy {
             transcripts: false,
             meetings: false,
             granted: BTreeSet::new(),
+            orgs: BTreeMap::new(),
         }
     }
 }
 
 impl AgentPolicy {
+    /// What agents may do in one org: `None` is the home org, else a guest org's tenant id.
+    /// A guest org nobody shared allows nothing.
+    pub fn for_org(&self, org: Option<&str>) -> AgentPolicy {
+        let Some(org) = org else {
+            return AgentPolicy {
+                orgs: BTreeMap::new(),
+                ..self.clone()
+            };
+        };
+        let guest = self.orgs.get(org).cloned().unwrap_or_default();
+        AgentPolicy {
+            enabled: self.enabled && guest.enabled,
+            port: self.port,
+            granted: self.granted.clone(),
+            orgs: BTreeMap::new(),
+            ..guest
+        }
+    }
+
     pub fn access(&self, kind: ConversationKind) -> &Access {
         match kind {
             ConversationKind::Chat | ConversationKind::Meeting => &self.chats,
@@ -234,6 +257,34 @@ mod tests {
         );
         assert_eq!(policy.chats, Access::None);
         assert_eq!(policy.channels, Access::None);
+    }
+
+    #[test]
+    fn a_guest_org_allows_only_what_its_own_entry_shares() {
+        let mut home = policy(Access::All, Access::All, true);
+        home.granted.insert("g1".to_owned());
+        assert!(!home.for_org(Some("tenant-b")).can_read_any_kind("c1"));
+        assert!(!home.for_org(Some("tenant-b")).can_read_any_kind("g1"));
+        home.orgs.insert(
+            "tenant-b".to_owned(),
+            AgentPolicy {
+                enabled: true,
+                review: false,
+                ..policy(selected(&["c2"]), Access::None, false)
+            },
+        );
+        let guest = home.for_org(Some("tenant-b"));
+        assert!(guest.can_read(ConversationKind::Chat, "c2"));
+        assert!(!guest.can_write(ConversationKind::Chat, "c2"));
+        assert!(!guest.can_read(ConversationKind::Channel, "c3"));
+        assert!(guest.can_write(ConversationKind::Chat, "g1"));
+        assert!(!guest.review);
+        assert!(
+            home.for_org(None)
+                .can_write(ConversationKind::Channel, "c3")
+        );
+        home.enabled = false;
+        assert!(!home.for_org(Some("tenant-b")).enabled);
     }
 
     #[test]

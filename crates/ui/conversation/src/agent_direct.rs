@@ -22,17 +22,25 @@ use crate::views::attachment_tray::Destination;
 use crate::views::composer::{Outgoing, ReplyPreview};
 use crate::views::proposal_card::{needs_upload, outgoing_for};
 
+/// One per loaded org: sends that org's writes through its own engine. Idle once the org closed.
 pub fn install(state: Entity<AppState>, cx: &mut App) {
     let Some(api) = agent_api::handle(cx) else {
         return;
     };
+    let org = state.read(cx).orgs.active_guest().map(|org| org.id.clone());
+    let weak = state.downgrade();
     let reacting: Rc<RefCell<HashSet<String>>> = Rc::default();
     cx.observe(&api, move |_, cx| {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
         for entry in agent_api::direct_messages(cx) {
-            send_message(&state, entry, cx);
+            if entry.proposal.org == org {
+                send_message(&state, entry, cx);
+            }
         }
         for reaction in agent_api::direct_reactions(cx) {
-            if reacting.borrow_mut().insert(reaction.id.clone()) {
+            if reaction.org == org && reacting.borrow_mut().insert(reaction.id.clone()) {
                 apply_change(&state, reaction, reacting.clone(), cx);
             }
         }
@@ -291,7 +299,7 @@ fn apply_change(
     } else {
         None
     };
-    if !agent_api::begin_direct_reaction_execution(&reaction.id, cx) {
+    if !agent_api::begin_direct_reaction_execution(&reaction.id, &store, cx) {
         reacting.borrow_mut().remove(&reaction.id);
         return;
     }
