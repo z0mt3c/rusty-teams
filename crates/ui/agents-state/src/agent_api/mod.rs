@@ -267,6 +267,7 @@ pub fn forget_org(org: &str, cx: &mut App) {
         for entry in api.proposals.values_mut() {
             if entry.proposal.org.as_deref() == org {
                 entry.proposal.direct = false;
+                api.hub.hold(&entry.proposal.id);
             }
         }
         for reaction in api.reactions.values_mut() {

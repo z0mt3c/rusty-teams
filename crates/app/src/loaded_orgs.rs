@@ -132,6 +132,14 @@ pub fn install(home: Entity<AppState>, setup: GuestSetup, cx: &mut App) -> Entit
     if let Some(org) = start {
         orgs.update(cx, |orgs, cx| orgs.show(&org, None, cx));
     }
+    // Sharing an org in Settings > MCP loads it.
+    if let Some(api) = crate::agent_api::handle(cx) {
+        let loaded = orgs.downgrade();
+        cx.observe(&api, move |_, cx| {
+            loaded.update(cx, |orgs, cx| orgs.load_shared(cx)).ok();
+        })
+        .detach();
+    }
     orgs
 }
 
@@ -201,6 +209,7 @@ impl LoadedOrgs {
             AppEvent::Status | AppEvent::OrgMessage(_) if state == self.home => {
                 self.share_account_orgs(cx);
                 self.start_waiting(cx);
+                self.load_shared(cx);
             }
             AppEvent::Sidebar => self.share_unread(&state, cx),
             AppEvent::Call => self.follow_call(cx),
@@ -217,7 +226,7 @@ impl LoadedOrgs {
         } else if let Some(guest) = self.guests.iter().find(|guest| guest.org.id == org.id) {
             guest.state.clone()
         } else {
-            self.open_guest(org, cx)
+            self.open_guest(org, false, cx)
         };
         // A chat of a guest org that is no longer listed (a notification from before) is not
         // looked up in the home org.
@@ -251,13 +260,20 @@ impl LoadedOrgs {
         cx.notify();
     }
 
-    fn open_guest(&mut self, org: &Org, cx: &mut Context<Self>) -> Entity<AppState> {
+    /// `for_agents`: loaded only because it is shared with agents, not shown.
+    fn open_guest(
+        &mut self,
+        org: &Org,
+        for_agents: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<AppState> {
         // Its own sync tells again when it needs a sign-in.
         self.home.update(cx, |state, _| {
             state.org_sign_in.remove(&org.id);
             state.org_live_blocked.remove(&org.id);
         });
         let state = self.setup.open_state(org, &self.home, cx);
+        state.update(cx, |state, _| state.loaded_for_agents = for_agents);
         app_calendar_state::calendar(&state, cx);
         crate::agent_api::register_org(&org.id, state.read(cx).store.clone(), cx);
         crate::agent_api::watch(&state, cx);
@@ -281,6 +297,26 @@ impl LoadedOrgs {
         self.share_unread(&state, cx);
         self.follow_call(cx);
         state
+    }
+
+    /// Loads, without showing them, the guest orgs shared with agents, so agents reach them without
+    /// the user opening each one. Once the home org signed in, like the switcher would. An org
+    /// that wants a sign-in waits until the user opens it.
+    fn load_shared(&mut self, cx: &mut Context<Self>) {
+        let home = self.home.read(cx);
+        if !self.setup.mode.demo && home.org_opener.is_none() {
+            return;
+        }
+        let loaded: Vec<&str> = self
+            .guests
+            .iter()
+            .map(|guest| guest.org.id.as_str())
+            .collect();
+        let policy = crate::agent_api::policy(cx);
+        let shared = shared_to_load(home, |org| policy.for_org(Some(org)).enabled, &loaded);
+        for org in shared {
+            self.open_guest(&org, true, cx);
+        }
     }
 
     /// Starts the sync of every guest org opened before the home org signed in.
@@ -348,12 +384,23 @@ impl LoadedOrgs {
 
     /// Microsoft refused the guest org's sign-in: back to the home org, and the guest org stops.
     fn leave_refused(&mut self, tenant_id: &str, cx: &mut Context<Self>) {
+        let quiet = self
+            .guests
+            .iter()
+            .any(|guest| guest.org.id == tenant_id && guest.state.read(cx).loaded_for_agents);
         // A guest that removed the account closes on its own once its call report is done.
         if self.gone_after_call.contains(tenant_id) || !self.close_guest(tenant_id, cx) {
             return;
         }
-        self.home
-            .update(cx, |state, cx| state.announce_refused_org(tenant_id, cx));
+        self.home.update(cx, |state, cx| {
+            if quiet {
+                // Nobody asked for it: only the account menu's sign-in mark, as for a watched org.
+                state.org_sign_in.insert(tenant_id.to_owned());
+                cx.emit(AppEvent::Status);
+            } else {
+                state.announce_refused_org(tenant_id, cx);
+            }
+        });
         self.share_account_orgs(cx);
     }
 
@@ -505,6 +552,25 @@ impl LoadedOrgs {
     }
 }
 
+/// Guest orgs shared with agents that are not loaded yet. One that wants a sign-in, or removed
+/// the account, is left to the user.
+fn shared_to_load(home: &AppState, shared: impl Fn(&str) -> bool, loaded: &[&str]) -> Vec<Org> {
+    home.orgs
+        .list
+        .iter()
+        .filter(|org| {
+            let mut orgs = home.orgs.clone();
+            orgs.activate(org);
+            orgs.active_guest().is_some()
+                && shared(&org.id)
+                && !home.org_sign_in.contains(&org.id)
+                && !home.gone_orgs.contains(&org.id)
+                && !loaded.contains(&org.id.as_str())
+        })
+        .cloned()
+        .collect()
+}
+
 /// The main window's root: the shown org's views. Each org keeps its own views once shown, so
 /// switching back finds its chat, scroll position and drafts as they were.
 pub struct MainRoot {
@@ -627,6 +693,71 @@ mod tests {
             guest,
             member: false,
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_shared_guest_org_loads_unseen_and_a_refusal_closes_it_quietly(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mode = Mode {
+            demo: true,
+            ..Mode::default()
+        };
+        let shared = org("00000000-0000-4000-8000-00000000fab1", "Fabrikam", true);
+        let other = org("00000000-0000-4000-8000-00000000fab2", "Northwind", true);
+        let home = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(Arc::new(Store::open_in_memory().unwrap()), mode);
+                state.orgs.list =
+                    vec![org("home", "Contoso", false), shared.clone(), other.clone()];
+                state
+            })
+        });
+        let policy = |id: &str| id == shared.id;
+        let setup = GuestSetup {
+            account: Account::named("loaded-orgs-test").unwrap(),
+            mode,
+            database: Some("copy.sqlite3".into()),
+            start_org: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            browser: None,
+            #[cfg(windows)]
+            task_dialog_host: None,
+        };
+        let orgs = cx.update(|cx| install(home.clone(), setup, cx));
+        cx.update(|cx| {
+            let wanted = super::shared_to_load(home.read(cx), policy, &[]);
+            assert_eq!(wanted, [shared.clone()], "only the shared org");
+            assert!(super::shared_to_load(home.read(cx), policy, &[shared.id.as_str()]).is_empty());
+            orgs.update(cx, |orgs, cx| {
+                orgs.open_guest(&shared, true, cx);
+            });
+        });
+        cx.run_until_parked();
+        let loaded = cx.update(|cx| {
+            assert_eq!(*orgs.read(cx).shown(), home, "the window stays on its org");
+            let loaded = orgs.read(cx).states()[1].clone();
+            assert!(loaded.read(cx).loaded_for_agents && !loaded.read(cx).shown);
+            loaded
+        });
+        cx.update(|cx| {
+            loaded.update(cx, |state, cx| {
+                state.apply(
+                    crate::backend::BackendEvent::GuestOrgRefused(shared.id.clone()),
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(orgs.read(cx).states(), vec![home.clone()]);
+            assert_eq!(*orgs.read(cx).shown(), home);
+            assert!(home.read(cx).org_needs_sign_in(&shared));
+            assert!(
+                home.read(cx).notice.is_none(),
+                "no notice for an org nobody opened"
+            );
+            assert!(super::shared_to_load(home.read(cx), policy, &[]).is_empty());
+        });
     }
 
     #[gpui_kit::test]

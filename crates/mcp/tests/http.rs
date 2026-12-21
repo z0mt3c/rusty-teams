@@ -2596,7 +2596,11 @@ async fn a_file_on_this_computer_is_attached_by_its_path() {
     .await;
     assert!(!error, "{body}");
     std::fs::write(&notes, "# Changed after the review").unwrap();
-    let files = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap().files;
+    let files = harness
+        .hub
+        .pending_proposal(None, ALLOWED_CHAT)
+        .unwrap()
+        .files;
     assert_eq!(files[0].name, "Notas a\u{f1}o 2026.md");
     assert_eq!(files[0].path, Some(shown(std::path::Path::new(&notes))));
     assert_eq!(files[0].bytes.as_slice(), b"# Reviewed");
@@ -2766,7 +2770,13 @@ async fn documents_follow_the_existing_write_and_review_permissions() {
     assert!(!error, "{body}");
     let result: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(result["state"], "sending");
-    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap().direct);
+    assert!(
+        harness
+            .hub
+            .pending_proposal(None, ALLOWED_CHAT)
+            .unwrap()
+            .direct
+    );
 }
 
 #[tokio::test]
@@ -2814,7 +2824,11 @@ async fn invalid_files_do_not_replace_a_pending_message() {
         .await;
     }
     assert_eq!(
-        harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap().text,
+        harness
+            .hub
+            .pending_proposal(None, ALLOWED_CHAT)
+            .unwrap()
+            .text,
         "keep me"
     );
 }

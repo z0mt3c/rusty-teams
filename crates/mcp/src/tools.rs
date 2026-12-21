@@ -517,7 +517,7 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
-        description = "List the orgs (tenants) of the user's Teams account that agents may use: the home org, which every tool uses unless you pass org, and the guest orgs the user shared in rusty-teams Settings > MCP. Returns id, name, home, loaded (a guest org is only there once the user opened it in rusty-teams since its start) and allows: what agents may do in that org. Pass id or name as org to another tool to act in that org."
+        description = "List the orgs (tenants) of the user's Teams account that agents may use: the home org, which every tool uses unless you pass org, and the guest orgs the user shared in rusty-teams Settings > MCP. Returns id, name, home, loaded (rusty-teams loads a shared guest org at start; one that needs the user to sign in is only there once the user opened it) and allows: what agents may do in that org. Pass id or name as org to another tool to act in that org."
     )]
     async fn list_orgs(&self) -> Result<String, String> {
         let policy = self.hub.policy();
@@ -1613,7 +1613,7 @@ impl TeamsTools {
         // Only an org the user shared gets this far, so naming it leaks nothing.
         if !info.loaded {
             return Err(format!(
-                "org {} is not open in rusty-teams yet: the user has to open it there once",
+                "org {} is not loaded in rusty-teams: the user has to open it there once, it may need a sign-in",
                 info.name
             ));
         }

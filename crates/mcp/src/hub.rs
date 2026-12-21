@@ -3531,7 +3531,10 @@ mod tests {
         let (sender, _receiver) = unbounded_channel();
         let restored = AgentHub::new(store.clone(), open_policy(), sender);
         restored.restore_pending().unwrap();
-        assert_eq!(restored.pending_proposal(None, "c1"), Some(proposal.clone()));
+        assert_eq!(
+            restored.pending_proposal(None, "c1"),
+            Some(proposal.clone())
+        );
         let record = store::OutboxRecord {
             id: "outgoing".into(),
             conversation_id: "c1".into(),

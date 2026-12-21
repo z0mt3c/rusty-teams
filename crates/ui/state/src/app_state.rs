@@ -283,6 +283,9 @@ pub struct AppState {
     pub gone_orgs: HashSet<String>,
     /// Whether the window shows this state's org. The others stay loaded behind it.
     pub shown: bool,
+    /// A guest org loaded at start only because it is shared with agents, not shown yet this run:
+    /// a refused sign-in closes it quietly instead of opening a sign-in window.
+    pub loaded_for_agents: bool,
     /// Opens the account's guest orgs once the home org signed in; only the home org's state has it.
     pub org_opener: Option<crate::backend::OrgOpener>,
     /// Another loaded org holds the call: one call at a time across orgs, like Teams.
@@ -619,6 +622,7 @@ impl AppState {
             org_live_blocked: HashSet::new(),
             gone_orgs: HashSet::new(),
             shown: true,
+            loaded_for_agents: false,
             org_opener: None,
             call_elsewhere: false,
             raise_call_window: false,

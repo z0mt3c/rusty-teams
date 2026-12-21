@@ -163,6 +163,7 @@ impl AppState {
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         self.shown = shown;
         if shown {
+            self.loaded_for_agents = false;
             // Another org may have changed these shared settings while this one was hidden.
             self.weekly_pause = crate::notify::pause::WeeklyPause::load(&self.store);
             self.notifications_paused_until = crate::notify::pause::load(&self.store);
