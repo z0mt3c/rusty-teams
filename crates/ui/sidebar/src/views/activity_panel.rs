@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
+use app_base::orgs::{Org, Orgs};
 use app_ui_kit::render::elements::emoji_text;
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use gpui_kit::assets::IconName;
@@ -32,7 +33,7 @@ use crate::format;
 use crate::people::resolve_names;
 use crate::rows::{custom_emoji_image, reaction_text};
 use crate::theme;
-use crate::views::app_hooks::LiveChatListWidth;
+use crate::views::app_hooks::{self, LiveChatListWidth};
 
 const AVATAR_SIZE: f32 = 32.;
 const KIND_MARKER_SIZE: f32 = 16.;
@@ -371,6 +372,7 @@ impl ActivityPanel {
     fn proposal_row(
         &self,
         pending: &PendingProposal,
+        other_org: Option<&String>,
         sidebar: &Sidebar,
         images: &mut ReactionImages<'_>,
         today: NaiveDate,
@@ -408,7 +410,7 @@ impl ActivityPanel {
             headline: pending.headline(label.as_deref()),
             headline_wraps: false,
             detail,
-            lines: Vec::new(),
+            lines: other_org.into_iter().cloned().collect(),
             unread: !pending.seen,
             time: format::list_time_label(pending.created_at, today, offset),
             mark_read: Rc::new(move |cx: &mut App| agent_api::mark_proposal_seen(&proposal_id, cx)),
@@ -422,15 +424,7 @@ impl ActivityPanel {
         // Another org's draft is reviewed in that org, where its engine sends it.
         let orgs = &self.app.read(cx).orgs;
         if orgs.active_guest().map(|org| &org.id) != pending.org.as_ref() {
-            let target = orgs
-                .list
-                .iter()
-                .find(|org| match &pending.org {
-                    Some(id) => org.guest && &org.id == id,
-                    None => !org.guest,
-                })
-                .cloned();
-            if let Some(org) = target {
+            if let Some(org) = org_named(orgs, pending.org.as_deref()).cloned() {
                 let conversation_id = pending.conversation_id.clone();
                 self.app.update(cx, |state, cx| {
                     state.switch_org(&org, Some(&conversation_id), cx)
@@ -550,6 +544,21 @@ fn row_frame(parts: RowParts) -> Stateful<Div> {
                 )
                 .child(status_slot(element_id, unread, group, mark_read)),
         )
+}
+
+/// `None` is the home org, else a guest org's tenant id.
+fn org_named<'a>(orgs: &'a Orgs, org: Option<&str>) -> Option<&'a Org> {
+    orgs.list.iter().find(|candidate| match org {
+        Some(id) => candidate.guest && candidate.id == id,
+        None => !candidate.guest,
+    })
+}
+
+/// The org's name when it is not the one the window shows.
+fn other_org_name(orgs: &Orgs, org: Option<&str>) -> Option<String> {
+    (orgs.active_guest().map(|shown| shown.id.as_str()) != org)
+        .then(|| org_named(orgs, org).map(|org| org.name.clone()))
+        .flatten()
 }
 
 fn agent_avatar() -> Div {
@@ -1052,7 +1061,8 @@ fn location_line_with_index(entry: &Entry, sidebar: &SidebarIndex<'_>) -> Option
 }
 
 enum Slot<'a> {
-    Proposals(Vec<PendingProposal>),
+    /// With the org's name when a draft belongs to another org than the shown one.
+    Proposals(Vec<(PendingProposal, Option<String>)>),
     Header(String),
     Row(&'a Entry, RowText),
     Empty,
@@ -1061,7 +1071,13 @@ enum Slot<'a> {
 impl Slot<'_> {
     fn height(&self) -> f32 {
         match self {
-            Slot::Proposals(proposals) => HEADER_HEIGHT + proposals.len() as f32 * ROW_HEIGHT,
+            Slot::Proposals(proposals) => {
+                HEADER_HEIGHT
+                    + proposals
+                        .iter()
+                        .map(|(_, org)| row_height(false, usize::from(org.is_some())))
+                        .sum::<f32>()
+            }
             Slot::Header(_) => HEADER_HEIGHT,
             Slot::Row(_, text) => text.height(),
             Slot::Empty => EMPTY_HEIGHT,
@@ -1124,9 +1140,13 @@ impl Render for ActivityPanel {
             .shown(f32::from(window.viewport_size().width));
         let text_width = list_width - ROW_CHROME_WIDTH;
         let mut slots: Vec<Slot> = Vec::new();
-        let proposals: Vec<PendingProposal> = agent_api::pending_proposals(cx)
+        let proposals: Vec<(PendingProposal, Option<String>)> = agent_api::pending_proposals(cx)
             .into_iter()
             .filter(|pending| admits_proposal(self.filter, pending))
+            .map(|pending| {
+                let org = other_org_name(&state.orgs, pending.org.as_deref());
+                (pending, org)
+            })
             .collect();
         if !proposals.is_empty() {
             slots.push(Slot::Proposals(proposals));
@@ -1188,10 +1208,17 @@ impl Render for ActivityPanel {
                 Slot::Proposals(proposals) => v_flex()
                     .debug_selector(|| ACTIVITY_PROPOSALS_TAG.into())
                     .child(group_header(tr("activity.agent_proposals")))
-                    .children(proposals.iter().map(|pending| {
+                    .children(proposals.iter().map(|(pending, other_org)| {
+                        // Another org's draft names its chat from that org's sidebar.
+                        let holder = other_org
+                            .as_ref()
+                            .and_then(|_| app_hooks::state_of(pending.org.as_deref(), cx));
                         self.proposal_row(
                             pending,
-                            &state.sidebar,
+                            other_org.as_ref(),
+                            holder
+                                .as_ref()
+                                .map_or(&state.sidebar, |holder| &holder.read(cx).sidebar),
                             &mut images,
                             today,
                             offset,
@@ -1257,7 +1284,7 @@ mod tests {
 
     use super::{
         ActivityPanel, ROW_HEIGHT, VIEWPORT_MARGIN, VisibleSlots, detail, headline, location_line,
-        visible_slots,
+        other_org_name, visible_slots,
     };
     use crate::activity::{Actor, Entry, Filter, Kind};
     use crate::activity_center::ActivityCenter;
@@ -1287,6 +1314,28 @@ mod tests {
             subtype: subtype.into(),
             ..entry(kind, count)
         }
+    }
+
+    #[test]
+    fn a_draft_names_its_org_only_when_another_org_is_shown() {
+        let org = |id: &str, name: &str, guest| app_base::orgs::Org {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            guest,
+            member: false,
+        };
+        let mut orgs = app_base::orgs::Orgs {
+            active: None,
+            list: vec![org("home", "Home", false), org("1234-ab", "Guest", true)],
+        };
+        assert_eq!(other_org_name(&orgs, None), None);
+        assert_eq!(
+            other_org_name(&orgs, Some("1234-ab")).as_deref(),
+            Some("Guest")
+        );
+        orgs.active = Some("1234-ab".to_owned());
+        assert_eq!(other_org_name(&orgs, Some("1234-ab")), None);
+        assert_eq!(other_org_name(&orgs, None).as_deref(), Some("Home"));
     }
 
     #[test]
