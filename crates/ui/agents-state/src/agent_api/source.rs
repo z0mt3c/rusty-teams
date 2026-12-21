@@ -101,23 +101,6 @@ impl AppSource {
         loaded.engine.replace(engine).is_none()
     }
 
-    /// The org whose cache holds the conversation, the home org first; `None` also when none does.
-    pub fn org_of(&self, conversation_id: &str) -> Option<String> {
-        let loaded: Vec<(Option<String>, Arc<Store>)> = self
-            .lock()
-            .loaded
-            .iter()
-            .map(|loaded| (loaded.id.clone(), loaded.store.clone()))
-            .collect();
-        loaded
-            .into_iter()
-            .find(|(_, store)| {
-                store.chat(conversation_id).ok().flatten().is_some()
-                    || store.channel(conversation_id).ok().flatten().is_some()
-            })
-            .and_then(|(org, _)| org)
-    }
-
     /// The org's cache, else the home org's.
     pub fn store_or_home(&self, org: Option<&str>) -> Arc<Store> {
         let orgs = self.lock();
@@ -618,7 +601,6 @@ mod tests {
         assert_eq!((orgs[0].id.as_str(), orgs[0].home), ("home-id", true));
         assert_eq!((orgs[1].id.as_str(), orgs[1].loaded), ("guest-id", false));
         assert!(source.store(Some("guest-id")).is_err());
-        assert_eq!(source.org_of("19:g@thread.v2"), None);
 
         source.add_org("guest-id", guest.clone());
         assert!(source.orgs()[1].loaded);
@@ -627,7 +609,6 @@ mod tests {
             &guest
         ));
         assert!(Arc::ptr_eq(&source.store(None).unwrap(), &home));
-        assert_eq!(source.org_of("19:g@thread.v2").as_deref(), Some("guest-id"));
         source.remove_org("guest-id");
         assert!(!source.orgs()[1].loaded);
     }

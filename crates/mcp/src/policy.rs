@@ -42,7 +42,7 @@ pub struct AgentPolicy {
     /// Conversations with a running write window: readable and writable while it lasts.
     pub granted: BTreeSet<String>,
     /// Guest orgs by tenant id. The fields above are the home org's; in an entry here `enabled`
-    /// shares that org with agents, and `port`, `granted` and `orgs` are not used.
+    /// shares that org with agents, `granted` holds that org's windows, `port` and `orgs` are unused.
     pub orgs: BTreeMap<String, AgentPolicy>,
 }
 
@@ -79,7 +79,6 @@ impl AgentPolicy {
         AgentPolicy {
             enabled: self.enabled && guest.enabled,
             port: self.port,
-            granted: self.granted.clone(),
             orgs: BTreeMap::new(),
             ..guest
         }
@@ -277,7 +276,18 @@ mod tests {
         assert!(guest.can_read(ConversationKind::Chat, "c2"));
         assert!(!guest.can_write(ConversationKind::Chat, "c2"));
         assert!(!guest.can_read(ConversationKind::Channel, "c3"));
-        assert!(guest.can_write(ConversationKind::Chat, "g1"));
+        assert!(
+            !guest.can_read_any_kind("g1"),
+            "a home window stays in the home org"
+        );
+        home.orgs
+            .get_mut("tenant-b")
+            .unwrap()
+            .granted
+            .insert("g2".to_owned());
+        let guest = home.for_org(Some("tenant-b"));
+        assert!(guest.can_write(ConversationKind::Chat, "g2"));
+        assert!(!home.for_org(None).granted.contains("g2"));
         assert!(!guest.review);
         assert!(
             home.for_org(None)

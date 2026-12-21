@@ -15,6 +15,7 @@ pub struct PendingWakeup {
 /// Feedback on a draft that waits for the session's running turn to end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldRevision {
+    pub org: Option<String>,
     pub conversation_id: String,
     pub proposal_id: String,
     pub prompt: String,
@@ -181,7 +182,7 @@ impl AgentRuns {
         let outstanding: Vec<HeldRevision> = held
             .into_iter()
             .filter(|revision| {
-                crate::agent_api::revision(&revision.conversation_id, cx)
+                crate::agent_api::revision(revision.org.as_deref(), &revision.conversation_id, cx)
                     .is_some_and(|waiting| waiting.proposal_id == revision.proposal_id)
             })
             .collect();

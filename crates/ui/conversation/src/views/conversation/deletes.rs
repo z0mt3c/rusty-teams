@@ -27,6 +27,7 @@ impl ConversationView {
             self.remember_delete(&record, cx);
             if let Some(proposal_id) = &proposal_id {
                 crate::agent_api::resolve_reaction_proposal(
+                    self.agent_org(cx).as_deref(),
                     &record.conversation_id,
                     message_id,
                     proposal_id,
@@ -66,6 +67,7 @@ impl ConversationView {
         let (conversation_id, message_id) = (record.conversation_id, record.message_id);
         let (failed_conversation, failed_message) = (conversation_id.clone(), message_id.clone());
         let app = self.app.downgrade();
+        let agent_org = self.agent_org(cx);
         let receiver = runtime::spawn(async move {
             if let Some(engine) = engine {
                 engine
@@ -101,6 +103,7 @@ impl ConversationView {
                         return;
                     }
                     crate::agent_api::resolve_reaction_proposal(
+                        agent_org.as_deref(),
                         &failed_conversation,
                         &failed_message,
                         proposal_id,

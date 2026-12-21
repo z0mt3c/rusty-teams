@@ -1435,7 +1435,13 @@ async fn without_review_messages_and_reactions_go_out_directly() {
     assert!(!is_error, "{body}");
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["state"], "sending");
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).unwrap().direct);
+    assert!(
+        harness
+            .hub
+            .pending_proposal(None, ALLOWED_CHAT)
+            .unwrap()
+            .direct
+    );
 }
 
 #[tokio::test]
@@ -1447,7 +1453,7 @@ async fn an_agent_asks_for_a_window_and_writes_freely_once_it_is_granted() {
     assert!(!is_error, "{body}");
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["state"], "pending");
-    let pending = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let pending = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(pending.free_writing_ask.as_ref().unwrap().minutes, 480);
 
     harness.hub.grant_free_writing(
@@ -1560,7 +1566,7 @@ async fn a_claimed_session_id_never_borrows_another_runs_window() {
     });
     let (error, body) = call(&first, "write_message", args.clone()).await;
     assert!(!error, "{body}");
-    let pending = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let pending = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(pending.writer.as_deref(), Some("session:first"));
     harness.hub.grant_free_writing(
         None,
@@ -1614,7 +1620,7 @@ async fn write_is_refused_when_turned_off_or_out_of_scope() {
         text.contains("not found in org Example Home or not allowed"),
         "{text}"
     );
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_none());
+    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).is_none());
 }
 
 #[tokio::test]
@@ -2439,7 +2445,7 @@ async fn write_keeps_mentions_in_text_order() {
     )
     .await;
     assert!(!is_error, "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     let mentions: Vec<(&str, &str)> = proposal
         .mentions
         .iter()
@@ -2489,7 +2495,7 @@ async fn write_rejects_mentions_that_do_not_fit_the_text_or_the_chat() {
     .await;
     assert!(!is_error, "{body}");
     harness.hub.resolve(
-        &harness.hub.pending_proposal(ALLOWED_CHAT).unwrap().id,
+        &harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap().id,
         Outcome::Discarded,
     );
 
@@ -2497,7 +2503,7 @@ async fn write_rejects_mentions_that_do_not_fit_the_text_or_the_chat() {
     let text = write_error(&client, base("hi @Ada Example", json!([blank]))).await;
     assert!(text.contains("user_id and a name"), "{text}");
 
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_none());
+    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).is_none());
 
     let (is_error, body) = call(
         &client,
@@ -2537,7 +2543,7 @@ async fn write_accepts_documents_alone_or_alongside_text_and_images() {
     )
     .await;
     assert!(!error, "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert!(proposal.text.is_empty());
     assert!(!proposal.direct);
     assert_eq!(proposal.files.len(), 4);
@@ -2550,7 +2556,7 @@ async fn write_accepts_documents_alone_or_alongside_text_and_images() {
     )
     .await;
     assert!(!error, "{body}");
-    let post = harness.hub.pending_proposal(CHANNEL).unwrap();
+    let post = harness.hub.pending_proposal(None, CHANNEL).unwrap();
     assert_eq!(post.files[0].name, "notes.md");
     assert_eq!(post.images.len(), 1);
     assert_eq!(post.subject.as_deref(), Some("Report"));
@@ -2582,7 +2588,7 @@ async fn a_file_on_this_computer_is_attached_by_its_path() {
     .await;
     assert!(!error, "{body}");
     std::fs::write(&notes, "# Changed after the review").unwrap();
-    let files = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap().files;
+    let files = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap().files;
     assert_eq!(files[0].name, "Notas a\u{f1}o 2026.md");
     assert_eq!(files[0].path, Some(shown(std::path::Path::new(&notes))));
     assert_eq!(files[0].bytes.as_slice(), b"# Reviewed");
@@ -2630,7 +2636,7 @@ async fn the_draft_names_the_real_file_behind_a_path() {
         let message = json!({"conversation_id": ALLOWED_CHAT, "files": [{"path": path}]});
         let (error, body) = call(&client, "write_message", message).await;
         assert!(!error, "{}: {body}", path.display());
-        let draft = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+        let draft = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
         assert_eq!(draft.files[0].name, "key.txt", "{}", path.display());
         assert_eq!(draft.files[0].path, Some(shown(&key)), "{}", path.display());
     }
@@ -2654,7 +2660,7 @@ async fn a_file_read_from_this_computer_always_waits_for_the_user() {
     assert!(!error, "{body}");
     let result: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(result["state"], "pending");
-    let draft = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let draft = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert!(!draft.direct);
     let next = json!({"conversation_id": ALLOWED_CHAT, "text": "nothing is uploading"});
     let (error, body) = call(&client, "write_message", next).await;
@@ -2713,7 +2719,7 @@ async fn a_path_that_is_not_a_plain_local_file_is_refused() {
         let text = write_error(&client, message).await;
         assert!(text.contains(reason), "{files}: {text}");
     }
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_none());
+    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).is_none());
 }
 
 /// Opening a share would sign in to a server the agent picked.
@@ -2752,7 +2758,7 @@ async fn documents_follow_the_existing_write_and_review_permissions() {
     assert!(!error, "{body}");
     let result: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(result["state"], "sending");
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).unwrap().direct);
+    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap().direct);
 }
 
 #[tokio::test]
@@ -2763,7 +2769,7 @@ async fn a_message_after_a_file_waits_for_the_upload() {
         json!({"conversation_id":ALLOWED_CHAT, "files":[{"name":"notes.md","data_base64":"YQ=="}]});
     let (error, body) = call(&client, "write_message", file).await;
     assert!(!error, "{body}");
-    let uploading = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let uploading = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert!(harness.hub.begin_upload(&uploading));
     let text = json!({"conversation_id":ALLOWED_CHAT, "text":"here it is"});
     let refusal = write_error(&client, text.clone()).await;
@@ -2800,7 +2806,7 @@ async fn invalid_files_do_not_replace_a_pending_message() {
         .await;
     }
     assert_eq!(
-        harness.hub.pending_proposal(ALLOWED_CHAT).unwrap().text,
+        harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap().text,
         "keep me"
     );
 }
@@ -2820,7 +2826,7 @@ async fn write_stores_four_images_of_four_megabytes() {
     )
     .await;
     assert!(!is_error, "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(proposal.images.len(), 4);
     assert_eq!(proposal.images[0].name, "image-1.png");
     assert_eq!(proposal.images[3].mime_type, "image/png");
@@ -2876,7 +2882,7 @@ async fn write_rejects_bad_images() {
     let text = write_error(&client, with_images(vec![broken])).await;
     assert!(text.contains("not valid base64"), "{text}");
 
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_none());
+    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).is_none());
 }
 
 #[tokio::test]
@@ -2956,7 +2962,7 @@ async fn reaction_proposal_resolution_reaches_wait_for_event() {
     let body = json_of(&body);
     assert_eq!(body["state"], "pending");
     let proposal_id = body["proposal_id"].as_str().unwrap();
-    assert_eq!(harness.hub.pending_reactions(ALLOWED_CHAT).len(), 1);
+    assert_eq!(harness.hub.pending_reactions(None, ALLOWED_CHAT).len(), 1);
     assert!(
         harness
             .hub
@@ -2988,8 +2994,8 @@ async fn a_message_and_a_reaction_proposal_stay_pending_side_by_side() {
     )
     .await;
     assert!(!is_error, "{body}");
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_some());
-    assert_eq!(harness.hub.pending_reactions(ALLOWED_CHAT).len(), 1);
+    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).is_some());
+    assert_eq!(harness.hub.pending_reactions(None, ALLOWED_CHAT).len(), 1);
     assert_eq!(harness.store.pending_agent_proposals().unwrap().len(), 1);
     assert_eq!(harness.store.pending_agent_reactions().unwrap().len(), 1);
 }
@@ -3018,7 +3024,7 @@ async fn add_reaction_checks_scope_message_and_emoji() {
         assert!(is_error, "{text}");
         assert!(text.contains(expected), "{text}");
     }
-    assert!(harness.hub.pending_reactions(ALLOWED_CHAT).is_empty());
+    assert!(harness.hub.pending_reactions(None, ALLOWED_CHAT).is_empty());
 
     let mut deleted = harness
         .store
@@ -3170,7 +3176,7 @@ async fn an_exact_full_name_is_mentioned_without_the_mentions_parameter() {
     .await;
     assert!(!is_error, "{body}");
     assert!(json_of(&body).get("not_mentioned").is_none(), "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(
         mention_ids(&proposal),
         [("user-ada", "ada example"), ("user-bob", "Bob Sample")]
@@ -3192,7 +3198,7 @@ async fn explicit_and_automatic_mentions_merge_in_text_order_without_duplicates(
     )
     .await;
     assert!(!is_error, "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(
         mention_ids(&proposal),
         [("user-bob", "Bob Sample"), ("user-ada", "Ada Example")]
@@ -3213,7 +3219,7 @@ async fn a_first_name_alone_is_not_mentioned_but_reported() {
     assert!(
         harness
             .hub
-            .pending_proposal(ALLOWED_CHAT)
+            .pending_proposal(None, ALLOWED_CHAT)
             .unwrap()
             .mentions
             .is_empty()
@@ -3254,7 +3260,7 @@ async fn people_with_the_same_name_are_not_mentioned_and_are_reported() {
     )
     .await;
     assert!(!is_error, "{body}");
-    let proposal = harness.hub.pending_proposal(CHANNEL).unwrap();
+    let proposal = harness.hub.pending_proposal(None, CHANNEL).unwrap();
     assert_eq!(mention_ids(&proposal), [("user-ada", "Ada Example")]);
     let reported = json_of(&body)["not_mentioned"].to_string();
     assert!(
@@ -3277,7 +3283,7 @@ async fn mentions_in_links_code_and_after_words_are_skipped_and_reported() {
     )
     .await;
     assert!(!is_error, "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(mention_ids(&proposal), [("user-ada", "Ada Example")]);
     let reported = json_of(&body)["not_mentioned"].to_string();
     assert!(
@@ -3317,7 +3323,7 @@ async fn adding_a_reaction_the_user_already_made_is_refused() {
     .await;
     assert!(is_error);
     assert!(text.contains("already reacted"), "{text}");
-    assert!(harness.hub.pending_reactions(ALLOWED_CHAT).is_empty());
+    assert!(harness.hub.pending_reactions(None, ALLOWED_CHAT).is_empty());
 }
 
 #[tokio::test]
@@ -3431,7 +3437,7 @@ async fn an_agent_edits_or_deletes_only_the_users_own_messages() {
     .await;
     assert!(!is_error, "{body}");
     assert_eq!(json_of(&body)["state"], "pending");
-    let pending = harness.hub.pending_reactions(ALLOWED_CHAT);
+    let pending = harness.hub.pending_reactions(None, ALLOWED_CHAT);
     let [edit] = pending.as_slice() else {
         panic!("one pending change: {pending:?}")
     };
@@ -3449,7 +3455,7 @@ async fn an_agent_edits_or_deletes_only_the_users_own_messages() {
     .await;
     assert!(!is_error, "{body}");
     let delete_id = json_of(&body)["proposal_id"].as_str().unwrap().to_owned();
-    let pending = harness.hub.pending_reactions(ALLOWED_CHAT);
+    let pending = harness.hub.pending_reactions(None, ALLOWED_CHAT);
     assert_eq!(pending.len(), 1, "the delete replaces the edit");
     assert_eq!(pending[0].action, MessageAction::Delete);
     assert!(
@@ -3493,7 +3499,7 @@ async fn an_agent_takes_back_only_a_reaction_the_user_has() {
     .await;
     assert!(!is_error, "{body}");
     assert_eq!(
-        harness.hub.pending_reactions(ALLOWED_CHAT)[0].action,
+        harness.hub.pending_reactions(None, ALLOWED_CHAT)[0].action,
         MessageAction::Unreact {
             emoji: "\u{1F44D}".to_owned()
         }
@@ -3585,7 +3591,10 @@ async fn a_guest_chat_is_reached_only_with_org_and_writes_stay_in_that_org() {
     )
     .await;
     assert!(!is_error, "{body}");
-    let proposal = harness.hub.pending_proposal(GUEST_CHAT).unwrap();
+    let proposal = harness
+        .hub
+        .pending_proposal(Some(GUEST_ORG), GUEST_CHAT)
+        .unwrap();
     assert_eq!(proposal.org.as_deref(), Some(GUEST_ORG));
     let (is_error, body) = call(
         &client,
@@ -3595,9 +3604,23 @@ async fn a_guest_chat_is_reached_only_with_org_and_writes_stay_in_that_org() {
     .await;
     assert!(!is_error, "{body}");
     assert_eq!(
-        harness.hub.pending_reactions(GUEST_CHAT)[0].org.as_deref(),
+        harness.hub.pending_reactions(Some(GUEST_ORG), GUEST_CHAT)[0]
+            .org
+            .as_deref(),
         Some(GUEST_ORG)
     );
+    let (error, text) = call(
+        &client,
+        "write_message",
+        json!({
+            "conversation_id": GUEST_CHAT,
+            "org": GUEST_ORG,
+            "files": [{"name": "notes.md", "data_base64": STANDARD.encode("x")}],
+        }),
+    )
+    .await;
+    assert!(error);
+    assert!(text.contains("only be sent in the home org"), "{text}");
     let (is_error, _) = call(
         &client,
         "write_message",

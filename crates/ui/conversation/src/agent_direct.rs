@@ -108,14 +108,15 @@ fn route(in_channel: bool, target_message: Option<MessageRecord>) -> Route {
 
 pub(crate) fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &mut App) {
     let conversation_id = entry.proposal.conversation_id.clone();
+    let org = entry.proposal.org.clone();
     let destination = Destination::of(Some(&conversation_id), &state.read(cx).store);
     let Some(engine) = live_engine(state, cx).filter(|_| !needs_upload(&entry, destination)) else {
-        agent_api::hold_for_review(&conversation_id, cx);
+        agent_api::hold_for_review(org.as_deref(), &conversation_id, cx);
         return;
     };
     if let Some(reason) = files_refusal(state.read(cx), &conversation_id, &entry.proposal.files) {
-        agent_api::hold_for_review(&conversation_id, cx);
-        agent_api::fail_proposal(&conversation_id, reason, cx);
+        agent_api::hold_for_review(org.as_deref(), &conversation_id, cx);
+        agent_api::fail_proposal(org.as_deref(), &conversation_id, reason, cx);
         return;
     }
     let in_channel = destination == Destination::Channel;
@@ -128,8 +129,13 @@ pub(crate) fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &
         && entry.proposal.reply_to_message_id.is_some()
         && target_message.is_none()
     {
-        agent_api::hold_for_review(&conversation_id, cx);
-        agent_api::fail_proposal(&conversation_id, tr("agent_run.message_gone"), cx);
+        agent_api::hold_for_review(org.as_deref(), &conversation_id, cx);
+        agent_api::fail_proposal(
+            org.as_deref(),
+            &conversation_id,
+            tr("agent_run.message_gone"),
+            cx,
+        );
         return;
     }
     let Route {
@@ -159,7 +165,7 @@ pub(crate) fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &
     if let Some(record) = delivery.record() {
         state.read(cx).store.put_outbox(&record).ok();
     }
-    agent_api::resolve_proposal(&delivery.conversation_id, Outcome::Sent, cx);
+    agent_api::resolve_proposal(org.as_deref(), &delivery.conversation_id, Outcome::Sent, cx);
     deliver_queued(state, engine, delivery, cx);
 }
 
@@ -252,15 +258,16 @@ fn apply_change(
         reaction.conversation_id.clone(),
         reaction.message_id.clone(),
     );
+    let org = reaction.org.clone();
     let Some(engine) = live_engine(state, cx) else {
-        agent_api::hold_reaction_for_review(&conversation_id, &message_id, cx);
+        agent_api::hold_reaction_for_review(org.as_deref(), &conversation_id, &message_id, cx);
         reacting.borrow_mut().remove(&reaction.id);
         return;
     };
     let store = state.read(cx).store.clone();
     let Ok(mut records) = store.messages_by_id(&conversation_id, std::slice::from_ref(&message_id))
     else {
-        agent_api::hold_reaction_for_review(&conversation_id, &message_id, cx);
+        agent_api::hold_reaction_for_review(org.as_deref(), &conversation_id, &message_id, cx);
         reacting.borrow_mut().remove(&reaction.id);
         return;
     };
@@ -269,6 +276,7 @@ fn apply_change(
         record.filter(|record| !record.deleted || matches!(reaction.action, MessageAction::Delete))
     else {
         agent_api::resolve_reaction_proposal(
+            org.as_deref(),
             &conversation_id,
             &message_id,
             &reaction.id,
@@ -280,6 +288,7 @@ fn apply_change(
     };
     if record.deleted {
         agent_api::resolve_reaction_proposal(
+            org.as_deref(),
             &conversation_id,
             &message_id,
             &reaction.id,
@@ -291,7 +300,7 @@ fn apply_change(
     }
     let removal = if let MessageAction::Unreact { emoji } = &reaction.action {
         let Some(me) = crate::data::me(&store) else {
-            agent_api::hold_reaction_for_review(&conversation_id, &message_id, cx);
+            agent_api::hold_reaction_for_review(org.as_deref(), &conversation_id, &message_id, cx);
             reacting.borrow_mut().remove(&reaction.id);
             return;
         };
@@ -312,7 +321,7 @@ fn apply_change(
         })
     {
         agent_api::release_reaction_execution(&reaction.id, cx);
-        agent_api::hold_reaction_for_review(&conversation_id, &message_id, cx);
+        agent_api::hold_reaction_for_review(org.as_deref(), &conversation_id, &message_id, cx);
         reacting.borrow_mut().remove(&reaction.id);
         return;
     }
@@ -367,6 +376,7 @@ fn apply_change(
             }
             if done {
                 agent_api::resolve_reaction_proposal(
+                    org.as_deref(),
                     &conversation_id,
                     &message_id,
                     &reaction.id,
@@ -375,7 +385,12 @@ fn apply_change(
                 );
             } else {
                 agent_api::release_reaction_execution(&reaction.id, cx);
-                agent_api::hold_reaction_for_review(&conversation_id, &message_id, cx);
+                agent_api::hold_reaction_for_review(
+                    org.as_deref(),
+                    &conversation_id,
+                    &message_id,
+                    cx,
+                );
             }
             reacting.borrow_mut().remove(&reaction.id);
         });

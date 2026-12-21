@@ -128,14 +128,14 @@ pub fn apply(
         UiEvent::ProposalChanged(proposal) => {
             let store = source.store_or_home(proposal.org.as_deref());
             proposals.insert(
-                proposal.conversation_id.clone(),
+                mcp::org_key(proposal.org.as_deref(), &proposal.conversation_id),
                 entry(proposal, pictures, ProposalStatus::Pending, &store),
             );
         }
         UiEvent::ProposalStale(proposal) => {
             let store = source.store_or_home(proposal.org.as_deref());
             proposals.insert(
-                proposal.conversation_id.clone(),
+                mcp::org_key(proposal.org.as_deref(), &proposal.conversation_id),
                 entry(
                     proposal,
                     pictures,
@@ -146,23 +146,27 @@ pub fn apply(
                 ),
             );
         }
-        UiEvent::ProposalRemoved { conversation_id } => {
-            proposals.remove(&conversation_id);
+        UiEvent::ProposalRemoved {
+            org,
+            conversation_id,
+        } => {
+            proposals.remove(&mcp::org_key(org.as_deref(), &conversation_id));
         }
         UiEvent::ReactionProposalChanged(reaction) => {
             reactions.insert(
                 (
-                    reaction.conversation_id.clone(),
+                    mcp::org_key(reaction.org.as_deref(), &reaction.conversation_id),
                     reaction.message_id.clone(),
                 ),
                 reaction,
             );
         }
         UiEvent::ReactionProposalRemoved {
+            org,
             conversation_id,
             message_id,
         } => {
-            reactions.remove(&(conversation_id, message_id));
+            reactions.remove(&(mcp::org_key(org.as_deref(), &conversation_id), message_id));
         }
         UiEvent::MeetingProposalsChanged
         | UiEvent::WakeupScheduled(_)
@@ -407,8 +411,8 @@ pub fn expire_reaction_proposals(
     conversation_id: &str,
     my_user_id: Option<&str>,
 ) {
-    for reaction in hub.pending_reactions(conversation_id) {
-        if reaction.org.as_deref() != org || hub.reaction_is_executing(&reaction.id) {
+    for reaction in hub.pending_reactions(org, conversation_id) {
+        if hub.reaction_is_executing(&reaction.id) {
             continue;
         }
         let Ok(mut messages) =
@@ -822,7 +826,7 @@ mod tests {
 
         expire_reaction_proposals(&hub, None, &store, CONVERSATION, Some(ME));
         let pending: Vec<_> = hub
-            .pending_reactions(CONVERSATION)
+            .pending_reactions(None, CONVERSATION)
             .into_iter()
             .map(|reaction| reaction.message_id)
             .collect();
@@ -860,14 +864,14 @@ mod tests {
         .unwrap();
 
         expire_reaction_proposals(&hub, None, &store, CONVERSATION, Some(ME));
-        assert_eq!(hub.pending_reactions(CONVERSATION).len(), 1);
+        assert_eq!(hub.pending_reactions(None, CONVERSATION).len(), 1);
         store
             .upsert_messages(&[message("m", "sender", &[])])
             .unwrap();
         expire_reaction_proposals(&hub, None, &store, CONVERSATION, None);
-        assert_eq!(hub.pending_reactions(CONVERSATION).len(), 1);
+        assert_eq!(hub.pending_reactions(None, CONVERSATION).len(), 1);
         expire_reaction_proposals(&hub, None, &store, CONVERSATION, Some(ME));
-        assert!(hub.pending_reactions(CONVERSATION).is_empty());
+        assert!(hub.pending_reactions(None, CONVERSATION).is_empty());
     }
 
     #[test]
@@ -898,7 +902,7 @@ mod tests {
 
         expire_reaction_proposals(&hub, None, &store, CONVERSATION, Some(ME));
         let pending: Vec<_> = hub
-            .pending_reactions(CONVERSATION)
+            .pending_reactions(None, CONVERSATION)
             .into_iter()
             .map(|reaction| reaction.message_id)
             .collect();
@@ -939,7 +943,7 @@ mod tests {
             Some(ME),
         );
         expire_reaction_proposals(&hub, Some("tenant-b"), &guest, CONVERSATION, Some(ME));
-        assert_eq!(hub.pending_reactions(CONVERSATION).len(), 1);
+        assert_eq!(hub.pending_reactions(None, CONVERSATION).len(), 1);
     }
 
     #[test]
@@ -985,6 +989,7 @@ mod tests {
             &mut proposals,
             &mut reactions,
             UiEvent::ReactionProposalRemoved {
+                org: None,
                 conversation_id: CONVERSATION.to_owned(),
                 message_id: "m1".to_owned(),
             },
@@ -1157,7 +1162,7 @@ mod tests {
         );
         store.upsert_messages(&[accepted]).unwrap();
         expire_reaction_proposals(&hub, None, &store, CONVERSATION, Some(ME));
-        assert!(hub.pending_reactions(CONVERSATION).is_empty());
+        assert!(hub.pending_reactions(None, CONVERSATION).is_empty());
         assert!(events(&hub).iter().any(|kind| matches!(
             kind,
             EventKind::ReactionResolved {
@@ -1220,7 +1225,7 @@ mod tests {
         gone.deleted = true;
         store.upsert_messages(&[gone]).unwrap();
         rescan_watched(&SharedWatch::default(), &hub, None, &store, Some(ME));
-        assert!(hub.pending_reactions(CONVERSATION).is_empty());
+        assert!(hub.pending_reactions(None, CONVERSATION).is_empty());
     }
 
     #[test]

@@ -300,6 +300,8 @@ impl Global for AgentRunsHandle {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartRequest {
+    /// Guest org tenant id of the chat, `None` for the home org.
+    pub org: Option<String>,
     pub action_id: String,
     pub conversation_id: String,
     pub message_id: String,
@@ -912,9 +914,10 @@ impl AgentRuns {
         };
         let prompt = if let Some(revisions) = self.resuming_revisions.get_mut(&run_id) {
             revisions.retain(|revision| {
-                crate::agent_api::revision(&revision.conversation_id, cx).is_some_and(|waiting| {
-                    waiting.proposal_id == revision.proposal_id && !waiting.delivered
-                })
+                crate::agent_api::revision(revision.org.as_deref(), &revision.conversation_id, cx)
+                    .is_some_and(|waiting| {
+                        waiting.proposal_id == revision.proposal_id && !waiting.delivered
+                    })
             });
             if revisions.is_empty() {
                 self.finish(
@@ -1224,6 +1227,7 @@ impl AgentRuns {
         {
             for revision in revisions {
                 crate::agent_api::mark_revision_delivered(
+                    revision.org.as_deref(),
                     &revision.conversation_id,
                     &revision.proposal_id,
                     cx,
@@ -2290,6 +2294,7 @@ pub(super) mod tests {
                 .unwrap()
             });
             let held = |conversation_id: &str, proposal_id: &str| crate::agents::HeldRevision {
+                org: None,
                 conversation_id: conversation_id.to_owned(),
                 proposal_id: proposal_id.to_owned(),
                 prompt: format!("change {proposal_id}"),

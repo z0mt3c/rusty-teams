@@ -58,6 +58,11 @@ impl AppState {
         self.orgs.current()
     }
 
+    /// This state's org as agent state names it: the guest org's tenant id, `None` for home.
+    pub fn agent_org(&self) -> Option<&str> {
+        self.orgs.active_guest().map(|org| org.id.as_str())
+    }
+
     /// A guest org has no calendar for the account, like in Teams.
     pub fn calendar_available(&self) -> bool {
         self.orgs.active_guest().is_none() && self.mode.capabilities().calendar()

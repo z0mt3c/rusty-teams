@@ -41,6 +41,8 @@ use crate::source::{
 use store::SavedRecording;
 
 const REVIEW_NEXT: &str = "The user reviews this now. Before you end your turn, call wait_for_event until the result for this proposal_id arrives; revision_requested carries feedback: write it again with that feedback. If you stop earlier, the result comes with your next call as your_outcomes.";
+const GUEST_ORG_NO_FILES: &str =
+    "files can only be sent in the home org; in a guest org send text and images";
 const WAIT_FOR_EVENT: &str = "wait_for_event";
 const SCHEDULE_WAKEUP: &str = "schedule_wakeup";
 const SESSION_ID: &str = "session_id";
@@ -570,7 +572,7 @@ impl TeamsTools {
                     "kind": chat.kind,
                     "last_message_at": chat.last_message_at.map(timestamp),
                     "unread": chat.unread,
-                    "free_until": self.free_until(&chat.id),
+                    "free_until": self.free_until(org.id(), &chat.id),
                 })
             })
             .collect();
@@ -597,7 +599,7 @@ impl TeamsTools {
                         "channel": channel.name,
                         "last_message_at": channel.last_message_at.map(timestamp),
                         "unread": channel.unread,
-                        "free_until": self.free_until(&channel.id),
+                        "free_until": self.free_until(org.id(), &channel.id),
                     }));
                 }
             }
@@ -992,6 +994,10 @@ impl TeamsTools {
         }
         let text = params.text.trim();
         let raw_files = params.files.unwrap_or_default();
+        // The outbox a draft with files is queued in belongs to the home org.
+        if org.id.is_some() && !raw_files.is_empty() {
+            return Err(GUEST_ORG_NO_FILES.to_owned());
+        }
         if (text.is_empty() && raw_files.is_empty())
             || text.chars().count() > MAX_PROPOSAL_CHARACTERS
         {
@@ -1076,7 +1082,7 @@ impl TeamsTools {
         .map_err(failure)??;
         let mut result =
             json!({ "proposal_id": proposal.id, "state": write_state(proposal.direct) });
-        if let Some(until) = self.free_until(&proposal.conversation_id) {
+        if let Some(until) = self.free_until(proposal.org.as_deref(), &proposal.conversation_id) {
             result["free_until"] = json!(until);
         }
         if !not_mentioned.is_empty() {
@@ -1532,7 +1538,7 @@ impl TeamsTools {
         let live_captions = if params.recording_id.is_some() {
             Vec::new()
         } else {
-            self.hub.live_captions(chat_id)
+            self.hub.live_captions(org.id(), chat_id)
         };
         let fetched = match chosen.clone() {
             Some(recording) => {
@@ -1716,7 +1722,7 @@ impl TeamsTools {
             .ok_or_else(|| {
                 format!("message_id {message_id} is not a message of this conversation")
             })?;
-        let pending_here = self.hub.pending_reactions(conversation_id);
+        let pending_here = self.hub.pending_reactions(org.id(), conversation_id);
         if pending_here.len() >= MAX_PENDING_REACTIONS
             && !pending_here
                 .iter()
@@ -1859,7 +1865,7 @@ impl TeamsTools {
         Ok(response)
     }
 
-    fn free_until(&self, conversation_id: &str) -> Option<String> {
+    fn free_until(&self, org: Option<&str>, conversation_id: &str) -> Option<String> {
         let mut writers = self
             .writers
             .lock()
@@ -1867,7 +1873,7 @@ impl TeamsTools {
             .clone();
         writers.push(format!("connection:{}", self.connection_id));
         self.hub
-            .free_until_for(conversation_id, &writers)
+            .free_until_for(org, conversation_id, &writers)
             .map(timestamp)
     }
 
