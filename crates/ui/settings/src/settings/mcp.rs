@@ -1070,7 +1070,9 @@ impl McpView {
 
     /// Only with more than one org; with one the page stays as it was.
     fn org_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let orgs = self.app.read(cx).orgs.list.clone();
+        // The home org's state keeps the account's current org list.
+        let home = app_hooks::state_of(None, cx).unwrap_or_else(|| self.app.clone());
+        let orgs = home.read(cx).orgs.list.clone();
         if orgs.len() < 2 {
             return None;
         }
