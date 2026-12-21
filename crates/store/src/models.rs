@@ -493,6 +493,8 @@ pub struct AgentProposalRecord {
     pub created_at: DateTime<Utc>,
     pub state: String,
     pub resolved_at: Option<DateTime<Utc>>,
+    /// Tenant id of a guest org; `None` is the home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -526,4 +528,6 @@ pub struct AgentReactionRecord {
     /// The new text of an edit.
     pub text: Option<String>,
     pub mentions: Vec<AgentProposalMention>,
+    /// Tenant id of a guest org; `None` is the home org.
+    pub org: Option<String>,
 }
