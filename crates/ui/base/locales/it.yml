@@ -435,6 +435,7 @@ settings:
     chats_selected: "%{count} selezionate, incl. chat delle riunioni"
     conversation_access: Accesso alle conversazioni
     could_not_start: Impossibile avviare
+    guest_no_calendar: "Le organizzazioni ospiti non hanno un calendario, quindi non ci sono riunioni da leggere o organizzare."
     install: Installa
     installed: Installato
     installing: Installazione...
@@ -451,6 +452,9 @@ settings:
     note_direct: Gli agenti vedono solo ciò che è consentito qui. Senza revisione inviano a nome tuo.
     note_review: "Gli agenti vedono solo ciò che è consentito qui. Non inviano mai: lo fai tu."
     "off": "Disattivato - gli agenti non possono raggiungere Rusty Teams"
+    org: "Organizzazione"
+    org_detail: "Le impostazioni qui sotto valgono per questa organizzazione"
+    org_not_loaded: "Apri questa organizzazione una volta per scegliere le sue chat e i suoi canali."
     out_of_date: "Non aggiornato - Aggiorna"
     port: Porta
     port_detail: Può connettersi solo questo computer
@@ -463,6 +467,8 @@ settings:
     running: Gli agenti su questo computer possono leggere e scrivere
     selected: Selezionati
     server: Server MCP
+    share_org: "Condividi questa organizzazione con gli agenti"
+    share_org_detail: "Disattivato: gli agenti non vedono nulla in questa organizzazione"
     token: Token
     transcripts: Trascrizioni delle riunioni
     transcripts_detail: "Il testo pronunciato viene inviato al provider dell'agente"

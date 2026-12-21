@@ -19,7 +19,9 @@ use crate::data::is_one_on_one;
 use crate::fuzzy;
 use crate::i18n::{tr, tr_with};
 use crate::theme;
-use crate::views::settings_rows::{ROW_INSET, caption, control_row, locked_toggle_row, toggle_row};
+use crate::views::settings_rows::{
+    Choice, ROW_INSET, caption, control_row, locked_toggle_row, select, toggle_row,
+};
 use crate::views::switcher::{Candidate, candidate_avatar, candidates_from};
 use crate::views::widgets::icon;
 
@@ -207,6 +209,8 @@ pub struct McpView {
     install_busy: Option<(Target, InstallAction)>,
     install_errors: HashMap<Target, String>,
     wsl_unreachable: bool,
+    /// The org whose permissions the access part edits: `None` is the home org, else a tenant id.
+    org: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -241,6 +245,7 @@ impl McpView {
             install_busy: None,
             install_errors: HashMap::new(),
             wsl_unreachable: false,
+            org: None,
             _subscriptions: subscriptions,
         };
         view.refresh_wsl(cx);
@@ -434,6 +439,18 @@ fn masked_token(token: &str) -> String {
         .rev()
         .collect();
     format!("****...{tail}")
+}
+
+/// The permissions one org keeps: the top level for the home org, else that guest org's entry.
+fn org_policy<'a>(policy: &'a mut AgentPolicy, org: Option<&str>) -> &'a mut AgentPolicy {
+    match org {
+        Some(org) => policy.orgs.entry(org.to_owned()).or_default(),
+        None => policy,
+    }
+}
+
+fn edit_org(org: Option<String>, cx: &mut App, edit: impl FnOnce(&mut AgentPolicy)) {
+    agent_api::update_policy(cx, |policy| edit(org_policy(policy, org.as_deref())));
 }
 
 fn chat_kind_label(state: &AppState, conversation_id: &str) -> Option<String> {
@@ -666,7 +683,7 @@ impl McpView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !active {
                             this.picker = None;
-                            agent_api::update_policy(cx, |policy| {
+                            edit_org(this.org.clone(), cx, |policy| {
                                 *scope.access_mut(policy) = make()
                             });
                         }
@@ -733,9 +750,9 @@ impl McpView {
                         .justify_center()
                         .cursor_pointer()
                         .child(icon(IconName::X, 10., theme::text_faint()))
-                        .on_click(cx.listener(move |_, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             let conversation_id = conversation_id.clone();
-                            agent_api::update_policy(cx, |policy| {
+                            edit_org(this.org.clone(), cx, |policy| {
                                 if let Access::Selected(ids) = scope.access_mut(policy) {
                                     ids.remove(&conversation_id);
                                 }
@@ -784,7 +801,10 @@ impl McpView {
         cx: &mut Context<Self>,
     ) -> Div {
         let query = self.search_input.read(cx).value().to_string();
-        let state = self.app.read(cx);
+        let Some(state) = self.org_state(cx) else {
+            return note_box(tr("settings.mcp.org_not_loaded"), 0.);
+        };
+        let state = state.read(cx);
         let candidates: Vec<(String, Candidate)> = candidates_from(state)
             .into_iter()
             .filter(|(_, candidate)| scope.contains(candidate))
@@ -843,7 +863,7 @@ impl McpView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let conversation_id = conversation_id.clone();
                         this.picker = None;
-                        agent_api::update_policy(cx, |policy| {
+                        edit_org(this.org.clone(), cx, |policy| {
                             if let Access::Selected(ids) = scope.access_mut(policy) {
                                 ids.insert(conversation_id);
                             }
@@ -885,8 +905,13 @@ impl McpView {
     }
 
     fn access_tab(&self, cx: &mut Context<Self>) -> Div {
-        let policy = agent_api::policy(cx);
-        let titles: HashMap<String, String> = candidates_from(self.app.read(cx))
+        let mut saved = agent_api::policy(cx);
+        let policy = org_policy(&mut saved, self.org.as_deref()).clone();
+        let guest = self.org.is_some();
+        let titles: HashMap<String, String> = self
+            .org_state(cx)
+            .map(|state| candidates_from(state.read(cx)))
+            .unwrap_or_default()
             .into_iter()
             .map(|(label, candidate)| (candidate.selection.conversation_id().to_owned(), label))
             .collect();
@@ -968,7 +993,15 @@ impl McpView {
                 |policy| policy.transcripts = !policy.transcripts,
             ),
         ];
-        v_flex()
+        // Guest orgs have no calendar, so their calendar and meeting switches would do nothing.
+        let toggles = toggles.into_iter().filter(|(id, ..)| {
+            !(guest
+                && matches!(
+                    *id,
+                    "mcp-calendar" | "mcp-calendar-details" | "mcp-meetings"
+                ))
+        });
+        let controls = v_flex()
             .w_full()
             .child(self.scope_block(Scope::Chats, &policy, &titles, cx))
             .child(self.scope_block(Scope::Channels, &policy, &titles, cx))
@@ -985,9 +1018,45 @@ impl McpView {
                     .into_any_element();
                 }
                 toggle_row(id, title, detail, color, on)
-                    .on_click(cx.listener(move |_, _, _, cx| agent_api::update_policy(cx, flip)))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| edit_org(this.org.clone(), cx, flip)),
+                    )
                     .into_any_element()
             }))
+            .when(guest, |controls| {
+                controls.child(note_box(tr("settings.mcp.guest_no_calendar"), 4.))
+            });
+        let shared = !guest || policy.enabled;
+        v_flex()
+            .w_full()
+            .children(self.org_picker(cx))
+            .when(guest, |tab| {
+                tab.child(
+                    toggle_row(
+                        "mcp-org-share",
+                        tr("settings.mcp.share_org"),
+                        tr("settings.mcp.share_org_detail"),
+                        theme::text_muted(),
+                        policy.enabled,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.picker = None;
+                        edit_org(this.org.clone(), cx, |policy| {
+                            policy.enabled = !policy.enabled
+                        })
+                    })),
+                )
+            })
+            .child(if shared {
+                controls
+            } else {
+                // Shown but not clickable until the org is shared.
+                v_flex()
+                    .w_full()
+                    .relative()
+                    .child(controls.opacity(0.4))
+                    .child(div().absolute().inset_0().occlude())
+            })
             .child(note_box(
                 if policy.review {
                     tr("settings.mcp.note_review")
@@ -996,6 +1065,57 @@ impl McpView {
                 },
                 4.,
             ))
+    }
+
+    /// Only with more than one org; with one the page stays as it was.
+    fn org_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let orgs = self.app.read(cx).orgs.list.clone();
+        if orgs.len() < 2 {
+            return None;
+        }
+        let view = cx.entity().downgrade();
+        let mut label = String::new();
+        let choices = orgs
+            .into_iter()
+            .map(|org| {
+                let id = org.guest.then(|| org.id.clone());
+                let checked = id == self.org;
+                if checked {
+                    label = org.name.clone();
+                }
+                let view = view.clone();
+                Choice::new(org.name, checked, move |cx| {
+                    let id = id.clone();
+                    view.update(cx, |view, cx| {
+                        view.org = id;
+                        view.picker = None;
+                        cx.notify();
+                    })
+                    .ok();
+                })
+            })
+            .collect();
+        Some(control_row(
+            tr("settings.mcp.org"),
+            tr("settings.mcp.org_detail"),
+            select("mcp-org", label, false, choices),
+        ))
+    }
+
+    /// The loaded state of the org being edited; a guest org not opened this run has none.
+    fn org_state(&self, cx: &App) -> Option<Entity<AppState>> {
+        let states = app_widgets::views::app_hooks::loaded_orgs(cx);
+        if states.is_empty() {
+            return self.org.is_none().then(|| self.app.clone());
+        }
+        states.into_iter().find(|state| {
+            state
+                .read(cx)
+                .orgs
+                .active_guest()
+                .map(|org| org.id.as_str())
+                == self.org.as_deref()
+        })
     }
 
     fn install_row(&self, index: usize, target: Target, cx: &mut Context<Self>) -> Div {
