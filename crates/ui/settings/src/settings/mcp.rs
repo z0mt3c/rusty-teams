@@ -19,6 +19,7 @@ use crate::data::is_one_on_one;
 use crate::fuzzy;
 use crate::i18n::{tr, tr_with};
 use crate::theme;
+use crate::views::app_hooks;
 use crate::views::settings_rows::{
     Choice, ROW_INSET, caption, control_row, locked_toggle_row, select, toggle_row,
 };
@@ -1104,18 +1105,10 @@ impl McpView {
 
     /// The loaded state of the org being edited; a guest org not opened this run has none.
     fn org_state(&self, cx: &App) -> Option<Entity<AppState>> {
-        let states = app_widgets::views::app_hooks::loaded_orgs(cx);
-        if states.is_empty() {
+        if app_hooks::loaded_orgs(cx).is_empty() {
             return self.org.is_none().then(|| self.app.clone());
         }
-        states.into_iter().find(|state| {
-            state
-                .read(cx)
-                .orgs
-                .active_guest()
-                .map(|org| org.id.as_str())
-                == self.org.as_deref()
-        })
+        app_hooks::state_of(self.org.as_deref(), cx)
     }
 
     fn install_row(&self, index: usize, target: Target, cx: &mut Context<Self>) -> Div {

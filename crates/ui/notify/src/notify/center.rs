@@ -1073,7 +1073,10 @@ impl NotificationCenter {
     }
 
     fn present_proposal(&mut self, proposal: &PendingProposal, cx: &mut Context<Self>) {
-        let state = self.app.read(cx);
+        // A guest org's draft names its chat from that org's sidebar, not the shown one.
+        let state =
+            app_hooks::state_of(proposal.org.as_deref(), cx).unwrap_or_else(|| self.app.clone());
+        let state = state.read(cx);
         let desktop = state.chat_desktop_notifications(&proposal.conversation_id);
         let conversation =
             agent_api::pending::conversation_label(&state.sidebar, &proposal.conversation_id);

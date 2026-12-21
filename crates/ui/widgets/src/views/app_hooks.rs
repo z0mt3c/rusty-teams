@@ -38,6 +38,19 @@ pub fn loaded_orgs(cx: &App) -> Vec<Entity<AppState>> {
         .unwrap_or_default()
 }
 
+/// The loaded state of one org: `None` is the home org, else a guest org's tenant id.
+/// A guest org not opened this run has none.
+pub fn state_of(org: Option<&str>, cx: &App) -> Option<Entity<AppState>> {
+    loaded_orgs(cx).into_iter().find(|state| {
+        state
+            .read(cx)
+            .orgs
+            .active_guest()
+            .map(|org| org.id.as_str())
+            == org
+    })
+}
+
 /// The activity feed of `state`, once its views exist.
 pub fn activity_for(state: &Entity<AppState>, cx: &App) -> Option<Entity<ActivityCenter>> {
     (cx.try_global::<AppHooks>()?.activity_for)(state, cx)
