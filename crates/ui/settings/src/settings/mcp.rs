@@ -471,6 +471,7 @@ fn chat_kind_label(state: &AppState, conversation_id: &str) -> Option<String> {
 
 impl Render for McpView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drop_unlisted_org(cx);
         v_flex()
             .w_full()
             .child(caption(tr("settings.caption.server")))
@@ -1068,11 +1069,29 @@ impl McpView {
             ))
     }
 
+    /// A guest org that left the account's list falls back to the home org.
+    fn drop_unlisted_org(&mut self, cx: &App) {
+        let Some(org) = &self.org else {
+            return;
+        };
+        let listed = self
+            .home_orgs(cx)
+            .iter()
+            .any(|it| it.guest && &it.id == org);
+        if !listed {
+            self.org = None;
+        }
+    }
+
+    /// The home org's state keeps the account's current org list.
+    fn home_orgs(&self, cx: &App) -> Vec<app_base::orgs::Org> {
+        let home = app_hooks::state_of(None, cx).unwrap_or_else(|| self.app.clone());
+        home.read(cx).orgs.list.clone()
+    }
+
     /// Only with more than one org; with one the page stays as it was.
     fn org_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
-        // The home org's state keeps the account's current org list.
-        let home = app_hooks::state_of(None, cx).unwrap_or_else(|| self.app.clone());
-        let orgs = home.read(cx).orgs.list.clone();
+        let orgs = self.home_orgs(cx);
         if orgs.len() < 2 {
             return None;
         }
