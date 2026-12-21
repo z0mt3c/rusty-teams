@@ -419,6 +419,25 @@ impl ActivityPanel {
 
     fn open_proposal(&mut self, pending: &PendingProposal, cx: &mut Context<Self>) {
         agent_api::mark_proposal_seen(&pending.id, cx);
+        // Another org's draft is reviewed in that org, where its engine sends it.
+        let orgs = &self.app.read(cx).orgs;
+        if orgs.active_guest().map(|org| &org.id) != pending.org.as_ref() {
+            let target = orgs
+                .list
+                .iter()
+                .find(|org| match &pending.org {
+                    Some(id) => org.guest && &org.id == id,
+                    None => !org.guest,
+                })
+                .cloned();
+            if let Some(org) = target {
+                let conversation_id = pending.conversation_id.clone();
+                self.app.update(cx, |state, cx| {
+                    state.switch_org(&org, Some(&conversation_id), cx)
+                });
+            }
+            return;
+        }
         cx.emit(ActivityPanelEvent::Open {
             conversation_id: pending.conversation_id.clone(),
             message_id: pending.jump_message_id().to_owned(),
