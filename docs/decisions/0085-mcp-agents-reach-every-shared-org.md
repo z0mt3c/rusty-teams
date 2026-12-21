@@ -21,13 +21,15 @@ Options were an endpoint per org (its own port or path) or the org as part of th
 - Permissions per org: access, chats, channels, write, review, calendar, transcripts, meetings. MCP on or off and the port stay global. A write window belongs to one org's chat. They are app settings in the home cache (ADR 0041): the home org's on `mcp.settings` as before, the guest orgs' on `mcp.org_settings` by tenant id. A guest org starts with no access.
 - An unknown org and an org the user did not share get the same answer. A shared org that is not open in this run asks the user to open it once. A conversation id of another org without `org` is plain not found and names only the org that was searched.
 - Each org's own engine does its work: reading images, refreshing, writes, reactions, edits, deletes and transcripts. Proposals, reaction proposals, revisions, write windows, live captions and unseen results keep their org and are looked up by org and chat id together, because chat ids repeat across orgs (`48:notes` is in every org). A write without review goes out through that org's engine; a draft under review shows in that org's conversation and is sent from there, and the activity list switches to that org to open it.
-- Calendar, availability and new meetings stay with the home org: a guest org has no calendar (ADR 0017).
+- Calendar, availability and new meetings stay with the home org: a guest org has no calendar (ADR 0017). Calendar details (ADR 0083) have no switch there either.
+- File attachments (ADR 0071) stay with the home org: a draft with files is queued in the same transaction as its outbox row, and that outbox is the home org's. `write_message` refuses files for a guest org.
+- `events/poll` only reports the home org. It checks each event against the home org's cache, so a guest org's events are left out; `wait_for_event` reports them.
 
 ## Consequences
 
 - Agents that never pass `org` see and do what they did before.
-- A guest org's chats reach agents only once the user opened that org in this run; an org that is only watched has no cache for them.
+- rusty-teams loads every shared guest org at start, and an org when the user shares it, without showing it: a full sync and an engine per shared org, as if the user had opened it. Unshared orgs keep the light watch. A shared org whose sign-in is refused is left unloaded without a sign-in window or a notice, until the user opens it. Turning sharing off leaves a loaded org loaded until the app quits.
 - MCP on is also the home org's access switch: turning MCP on for a guest org's chat (starting an agent run there) shares the home org with what it shared before.
-- Migration 0043 adds `org` to the two proposal tables; rows from before belong to the home org.
+- Migration 0045 adds `org` to the two proposal tables; rows from before belong to the home org.
 - Agent runs started from a guest org's chat name the org in their prompt.
 - A write without review whose org closes before it goes out waits for review instead.
