@@ -45,6 +45,19 @@ struct LoadedOrg {
     id: Option<String>,
     store: Arc<Store>,
     engine: Option<Arc<Engine>>,
+    bridge: Bridge,
+}
+
+/// The org's message bridge tasks; they hold its engine, so they stop when the org closes.
+#[derive(Default)]
+struct Bridge(Vec<tokio::task::AbortHandle>);
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
 }
 
 impl AppSource {
@@ -56,6 +69,7 @@ impl AppSource {
                     id: None,
                     store: home,
                     engine: None,
+                    bridge: Bridge::default(),
                 }],
             }),
         }
@@ -79,6 +93,7 @@ impl AppSource {
             id: Some(org.to_owned()),
             store,
             engine: None,
+            bridge: Bridge::default(),
         });
     }
 
@@ -99,6 +114,19 @@ impl AppSource {
             return false;
         };
         loaded.engine.replace(engine).is_none()
+    }
+
+    /// Ties the bridge tasks to the org: they stop when it closes, or now if it already did.
+    pub fn keep_bridge(&self, org: Option<&str>, tasks: Vec<tokio::task::AbortHandle>) {
+        let tasks = Bridge(tasks);
+        if let Some(loaded) = self
+            .lock()
+            .loaded
+            .iter_mut()
+            .find(|loaded| loaded.id.as_deref() == org)
+        {
+            loaded.bridge = tasks;
+        }
     }
 
     /// The org's cache, else the home org's.
@@ -611,6 +639,32 @@ mod tests {
         assert!(Arc::ptr_eq(&source.store(None).unwrap(), &home));
         source.remove_org("guest-id");
         assert!(!source.orgs()[1].loaded);
+    }
+
+    #[test]
+    fn closing_a_guest_org_stops_its_message_bridge() {
+        let source = AppSource::new(Arc::new(Store::open_in_memory().unwrap()));
+        let bridge = || crate::runtime::spawn_abortable(std::future::pending::<()>()).1;
+        let stopped = |task: &tokio::task::AbortHandle| {
+            (0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                task.is_finished()
+            })
+        };
+        source.add_org("guest-id", Arc::new(Store::open_in_memory().unwrap()));
+        let (first, home) = (bridge(), bridge());
+        source.keep_bridge(Some("guest-id"), vec![first.clone()]);
+        source.keep_bridge(None, vec![home.clone()]);
+        source.add_org("guest-id", Arc::new(Store::open_in_memory().unwrap()));
+        assert!(stopped(&first), "reopening starts over");
+        let second = bridge();
+        source.keep_bridge(Some("guest-id"), vec![second.clone()]);
+        source.remove_org("guest-id");
+        assert!(stopped(&second));
+        let late = bridge();
+        source.keep_bridge(Some("guest-id"), vec![late.clone()]);
+        assert!(stopped(&late), "an org closed meanwhile gets no bridge");
+        assert!(!home.is_finished());
     }
 
     #[test]

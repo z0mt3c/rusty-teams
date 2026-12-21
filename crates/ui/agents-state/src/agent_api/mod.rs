@@ -243,7 +243,9 @@ fn engine_ready(org: Option<String>, engine: Arc<Engine>, cx: &mut App) {
     };
     let api = api.read(cx);
     if api.source.set_engine(org.as_deref(), engine.clone()) {
-        bridge::spawn_message_bridge(engine, api.hub.clone(), api.source.clone(), org);
+        let tasks =
+            bridge::spawn_message_bridge(engine, api.hub.clone(), api.source.clone(), org.clone());
+        api.source.keep_bridge(org.as_deref(), tasks);
     }
 }
 

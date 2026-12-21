@@ -478,18 +478,19 @@ fn own_reactions(
         .collect()
 }
 
-/// One per org: tags its events with `org` and reads that org's cache.
+/// One per org: tags its events with `org` and reads that org's cache. Abort the returned
+/// tasks when the org closes: the second one holds the engine, so it never ends on its own.
 pub fn spawn_message_bridge(
     engine: Arc<Engine>,
     hub: Arc<AgentHub>,
     source: Arc<AppSource>,
     org: Option<String>,
-) {
+) -> Vec<tokio::task::AbortHandle> {
     let started_at = Utc::now() - CLOCK_SKEW_ALLOWANCE;
     let watch: Arc<SharedWatch> = Arc::default();
     let rescan = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(tokio::sync::Notify::new());
-    drop(runtime::spawn({
+    let (_, ticker) = runtime::spawn_abortable({
         let (watch, hub, source, rescan, wake, org) = (
             watch.clone(),
             hub.clone(),
@@ -538,8 +539,8 @@ pub fn spawn_message_bridge(
                 }
             }
         }
-    }));
-    drop(runtime::spawn(async move {
+    });
+    let (_, messages) = runtime::spawn_abortable(async move {
         let mut receiver = engine.subscribe();
         let mut watermarks: HashMap<String, DateTime<Utc>> = HashMap::new();
         let mut stored_late: HashMap<String, HashSet<String>> = HashMap::new();
@@ -624,7 +625,8 @@ pub fn spawn_message_bridge(
             })
             .await;
         }
-    }));
+    });
+    vec![ticker, messages]
 }
 
 #[cfg(test)]
