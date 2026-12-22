@@ -562,8 +562,9 @@ impl Render for ToastView {
                 center.settings().account.show_preview,
             )
         };
+        // Transparent: the window can outlive its toast until the next sync closes it.
         let Some(model) = model else {
-            return div().size_full().bg(theme::popup()).into_any_element();
+            return div().size_full().into_any_element();
         };
         let text = describe(&model, preview_on);
         let narration = model

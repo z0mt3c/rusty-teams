@@ -716,6 +716,7 @@ impl NotificationCenter {
             self.unread_mentions.remove(&conversation_id);
             self.stack.remove_conversation(&conversation_id);
             self.urgent_repeats.stop_conversation(&conversation_id);
+            self.sync_windows(cx);
         }
         self.refresh_badge(cx);
     }
