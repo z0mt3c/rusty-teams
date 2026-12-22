@@ -2180,7 +2180,6 @@ state:
     new_message: "新しいメッセージ"
     image: "画像"
     file: "ファイル"
-    direct: "1 対 1"
     group_people: "グループ、%{count} 人"
   scheduled:
     row_time: "%{when} にスケジュール済み"

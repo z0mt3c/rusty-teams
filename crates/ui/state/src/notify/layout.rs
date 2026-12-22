@@ -1,5 +1,5 @@
 use super::platform::WorkArea;
-use super::rules::Corner;
+use super::rules::{ChatKind, Corner};
 use super::stack::{ReplyState, ToastModel};
 
 pub const TOAST_WIDTH: f32 = 360.;
@@ -10,6 +10,8 @@ pub const STACK_GAP: f32 = 8.;
 pub const ACTION_BUTTON: f32 = 28.;
 pub const SEND_BUTTON: f32 = 32.;
 const BASE_HEIGHT: f32 = 62.;
+/// The subtitle line and its gap; a 1:1 toast from the open org has none.
+const SUBTITLE_ROW: f32 = 18.;
 const PREVIEW_LINE: f32 = 18.;
 pub const PREVIEW_SIZE: f32 = 13.;
 pub const PREVIEW_MAX_LINES: usize = 2;
@@ -41,7 +43,13 @@ pub fn toast_height(model: &ToastModel, preview_lines: usize) -> f32 {
         return AGENT_CHROME_HEIGHT
             + preview_lines.clamp(1, PREVIEW_MAX_LINES) as f32 * PREVIEW_LINE;
     }
-    let base = BASE_HEIGHT + preview_lines.clamp(1, PREVIEW_MAX_LINES) as f32 * PREVIEW_LINE;
+    let subtitle = if model.org.is_none() && model.kind == ChatKind::Direct {
+        -SUBTITLE_ROW
+    } else {
+        0.
+    };
+    let base =
+        BASE_HEIGHT + subtitle + preview_lines.clamp(1, PREVIEW_MAX_LINES) as f32 * PREVIEW_LINE;
     match model.reply {
         ReplyState::Sent | ReplyState::Failed => CONFIRM_HEIGHT,
         ReplyState::Open => base + REPLY_SPACING + SEND_BUTTON + REPLY_FIELD_FRAME + REPLY_HINT_ROW,
@@ -178,13 +186,13 @@ mod tests {
 
     #[test]
     fn heights_stay_in_board_range() {
-        use super::super::rules::{ChatKind, Preview};
+        use super::super::rules::Preview;
         use super::super::stack::{ReplyState, ToastTimer};
         let model = |text: &str| ToastModel {
             id: 1,
             conversation_id: "a".into(),
             message_id: "m".into(),
-            kind: ChatKind::Direct,
+            kind: ChatKind::Group { member_count: 3 },
             chat_title: "T".into(),
             sender_id: None,
             sender_name: "S".into(),
@@ -209,6 +217,9 @@ mod tests {
         assert_eq!(toast_height(&model("Hi"), 2), 130.);
         assert_eq!(toast_height(&model("Hi"), 5), 130.);
         assert_eq!(toast_height(&model("Hi"), 0), 112.);
+        let mut direct = model("Hi");
+        direct.kind = ChatKind::Direct;
+        assert_eq!(toast_height(&direct, 1), 94.);
         let mut agent = model("Hi");
         agent.agent = Some(super::super::stack::AgentToast {
             kind: super::super::stack::AgentToastKind::Proposal {

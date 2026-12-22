@@ -55,7 +55,12 @@ impl ToastText {
     }
 
     pub fn narration(&self) -> String {
-        format!("{}, {}, {}", self.title, self.subtitle, self.preview)
+        [&self.title, &self.subtitle, &self.preview]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -109,7 +114,8 @@ pub fn describe(model: &ToastModel, preview_on: bool) -> ToastText {
 
 fn subtitle_of(kind: &ChatKind) -> String {
     match kind {
-        ChatKind::Direct => app_base::ui_locale::tr("state.notify.direct"),
+        // Teams shows only the sender on a 1:1 toast.
+        ChatKind::Direct => String::new(),
         ChatKind::Group { member_count } => app_base::ui_locale::tr_with(
             "state.notify.group_people",
             &[("count", &member_count.to_string())],
@@ -178,7 +184,8 @@ mod tests {
             true,
         );
         assert_eq!(text.title, "Priya Nair");
-        assert_eq!(text.subtitle, "Direct");
+        assert_eq!(text.subtitle, "");
+        assert_eq!(text.narration(), "Priya Nair, Hello");
         assert_eq!(text.preview, "Hello");
     }
 

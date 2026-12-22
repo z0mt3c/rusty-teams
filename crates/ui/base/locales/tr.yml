@@ -2389,7 +2389,6 @@ state:
     new_message: Yeni ileti
     image: Resim
     file: Dosya
-    direct: Doğrudan
     group_people: Grup, %{count} kişi
   scheduled:
     row_time: "Zamanlandı: %{when}"

@@ -2389,7 +2389,6 @@ state:
     new_message: Nuovo messaggio
     image: Immagine
     file: File
-    direct: Chat diretta
     group_people: "Gruppo, %{count} persone"
   scheduled:
     row_time: "Pianificato %{when}"

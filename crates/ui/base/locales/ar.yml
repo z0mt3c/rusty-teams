@@ -2389,7 +2389,6 @@ state:
     new_message: "رسالة جديدة"
     image: "صورة"
     file: "ملف"
-    direct: "مباشر"
     group_people: "مجموعة، %{count} أشخاص"
   scheduled:
     row_time: "مجدول %{when}"

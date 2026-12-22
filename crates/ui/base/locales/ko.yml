@@ -2389,7 +2389,6 @@ state:
     new_message: "새 메시지"
     image: "이미지"
     file: "파일"
-    direct: "1:1 채팅"
     group_people: "그룹, %{count}명"
   scheduled:
     row_time: "예약됨: %{when}"
