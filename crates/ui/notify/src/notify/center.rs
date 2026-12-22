@@ -153,6 +153,8 @@ pub struct NotificationCenter {
     activity: Entity<ActivityCenter>,
     main_window: AnyWindowHandle,
     main_native: Option<NativeHandle>,
+    /// Finds the screen the toasts go to. Unlike `main_native` it is set on macOS too.
+    main_toast: Option<NativeHandle>,
     settings: Settings,
     startup: StartupSettings,
     stack: ToastStack,
@@ -264,6 +266,7 @@ impl NotificationCenter {
             _proposal_observation: proposal_observation,
             main_window: window.window_handle(),
             main_native: platform::native_handle(window),
+            main_toast: platform::toast_handle(window),
             settings,
             startup: StartupSettings::load(&app.read(cx).store, !app.read(cx).mode.demo),
             stack: ToastStack::waking(waker.clone()),
@@ -485,6 +488,7 @@ impl NotificationCenter {
     pub fn attach_main_window(&mut self, window: &mut Window) {
         self.main_window = window.window_handle();
         self.main_native = platform::native_handle(window);
+        self.main_toast = platform::toast_handle(window);
         platform::set_window_icon(window, self.app_icon.png());
     }
 
@@ -1149,7 +1153,7 @@ impl NotificationCenter {
     }
 
     fn work_area(&self, cx: &App) -> WorkArea {
-        if let Some(area) = self.main_native.and_then(platform::work_area) {
+        if let Some(area) = self.main_toast.and_then(platform::work_area) {
             return area;
         }
         let bounds = cx
@@ -2845,7 +2849,7 @@ fn open_popup_or<V: Into<AnyView>>(
         };
         let handle = AnyWindowHandle::from(handle);
         let native = handle
-            .update(cx, |_, window, _| platform::native_handle(window))
+            .update(cx, |_, window, _| platform::toast_handle(window))
             .ok()
             .flatten();
         if let Some(native) = native {
