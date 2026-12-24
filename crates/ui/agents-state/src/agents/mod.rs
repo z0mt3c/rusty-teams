@@ -150,7 +150,7 @@ pub fn delegate(request: StartRequest, cx: &mut App) {
     let Some(action) = action else {
         return;
     };
-    let allowed = mcp_bridge::chat_allowed(&request.conversation_id, cx);
+    let allowed = mcp_bridge::chat_allowed(request.org.as_deref(), &request.conversation_id, cx);
     if needs_dialog(&action, allowed) {
         runs.update(cx, |_, cx| cx.emit(AgentRunsEvent::StartRequested(request)));
     } else {

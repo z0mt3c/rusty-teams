@@ -1440,6 +1440,11 @@ impl ConversationView {
             .map(|current| current.selection.conversation_id().to_owned())
     }
 
+    /// The org agent drafts of this view belong to: the shown chat id can exist in another org too.
+    fn agent_org(&self, cx: &App) -> Option<String> {
+        self.app.read(cx).agent_org().map(str::to_owned)
+    }
+
     fn own_record(&self, message_id: &str, cx: &App) -> Option<MessageRecord> {
         let conversation_id = self.conversation_id()?;
         let my_user_id = self.row_context(cx).my_user_id?;
@@ -1636,12 +1641,14 @@ impl ConversationView {
         if key.starts_with(PENDING_KEY_PREFIX) || key.starts_with(SCHEDULED_KEY_PREFIX) {
             return (Vec::new(), None);
         }
+        let org = self.app.read(cx).agent_org().map(str::to_owned);
         let settings = runs.read(cx).settings();
         let entries: Vec<DelegateEntry> = settings
             .actions
             .iter()
             .map(|action| {
                 let request = StartRequest {
+                    org: org.clone(),
                     action_id: action.id.clone(),
                     conversation_id: conversation_id.clone(),
                     message_id: key.to_owned(),

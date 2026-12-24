@@ -119,7 +119,11 @@ impl StartDialog {
         let mut dialog = StartDialog {
             app,
             subtitle: agent_name.to_owned(),
-            needs_allow: !mcp_bridge::chat_allowed(&request.conversation_id, cx),
+            needs_allow: !mcp_bridge::chat_allowed(
+                request.org.as_deref(),
+                &request.conversation_id,
+                cx,
+            ),
             request,
             sender,
             quote,
@@ -271,7 +275,11 @@ impl StartDialog {
         }
         let options = self.start_options();
         if self.needs_allow {
-            mcp_bridge::allow_chat(&self.request.conversation_id, cx);
+            mcp_bridge::allow_chat(
+                self.request.org.as_deref(),
+                &self.request.conversation_id,
+                cx,
+            );
         }
         if self.needs_allow && mcp_bridge::endpoint(cx).is_none() {
             start_run_when_mcp_ready(

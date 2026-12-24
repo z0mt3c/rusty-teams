@@ -1579,7 +1579,8 @@ impl SidebarView {
     }
 
     fn chats_body(&self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
-        let proposal_agents = crate::agent_api::pending_agents(cx);
+        let org = self.state.read(cx).agent_org().map(str::to_owned);
+        let proposal_agents = crate::agent_api::pending_agents(org.as_deref(), cx);
         let filtered_sections_buf: Option<(Vec<Section>, Vec<SectionMenuTarget>)>;
         let cached_guard: Option<std::cell::Ref<'_, Option<CachedChatSections>>>;
         let build = |cx: &App| {

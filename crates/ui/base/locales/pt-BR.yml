@@ -418,6 +418,12 @@ settings:
     up_navigate: "Focar a lista de mensagens"
     up_stay: "Permanecer na caixa de composição"
   mcp:
+    guest_no_calendar: "Organizações convidadas não têm calendário, então não há reuniões para ler ou organizar."
+    org: "Organização"
+    org_detail: "As configurações abaixo se aplicam a esta organização"
+    org_not_loaded: "Abra esta organização uma vez para escolher os chats e canais dela."
+    share_org: "Compartilhar esta organização com agentes"
+    share_org_detail: "Desativado: os agentes não veem nada nesta organização"
     add_channel: "+ Adicionar canal"
     calendar_details: "Detalhes do calendário"
     calendar_details_detail: "Descrições, participantes, locais e UIDs do iCal; textos de outras pessoas não são confiáveis"

@@ -716,10 +716,52 @@ mod tests {
     }
 
     #[test]
+    fn poll_leaves_out_events_of_a_shared_guest_org() {
+        let hub = hub();
+        let mut policy = hub.policy();
+        let guest = policy.clone();
+        policy.orgs.insert("tenant-b".into(), guest);
+        hub.set_policy(policy);
+        let start = hub.events_cursor();
+        // The same id is readable in the home org, so only the event's org can keep it out.
+        hub.message_arrived(
+            Some("tenant-b"),
+            "c1",
+            "m1",
+            false,
+            Utc::now(),
+            None,
+            "guest",
+        );
+        assert!(hub.events_cursor() > start);
+        let result = poll_result_for(
+            &hub,
+            &json!({
+                "name": "teams.message_received",
+                "cursor": cursor_from_seq(hub.events_epoch(), start),
+            }),
+            Utc::now(),
+            &[],
+        )
+        .unwrap()
+        .0;
+        assert_eq!(result["events"], json!([]));
+        assert_eq!(result["truncated"], false);
+    }
+
+    #[test]
     fn poll_returns_new_visible_events_and_advances_the_cursor() {
         let hub = hub();
         let start = hub.events_cursor();
-        hub.message_arrived("c1", "m1", false, Utc::now(), Some("Ada".into()), "hi");
+        hub.message_arrived(
+            None,
+            "c1",
+            "m1",
+            false,
+            Utc::now(),
+            Some("Ada".into()),
+            "hi",
+        );
         let result = poll_result_for(
             &hub,
             &json!({
@@ -756,9 +798,17 @@ mod tests {
         let hub = hub();
         let start = hub.events_cursor();
         for index in 0..3 {
-            hub.message_arrived("c1", &format!("m{index}"), false, Utc::now(), None, "hi");
+            hub.message_arrived(
+                None,
+                "c1",
+                &format!("m{index}"),
+                false,
+                Utc::now(),
+                None,
+                "hi",
+            );
         }
-        hub.message_arrived("c2", "other", false, Utc::now(), None, "other");
+        hub.message_arrived(None, "c2", "other", false, Utc::now(), None, "other");
         let first = poll_result_for(
             &hub,
             &json!({
@@ -819,7 +869,7 @@ mod tests {
     fn max_age_skips_old_events_and_reports_truncation() {
         let hub = hub();
         let start = hub.events_cursor();
-        hub.message_arrived("c1", "m1", false, Utc::now(), None, "hi");
+        hub.message_arrived(None, "c1", "m1", false, Utc::now(), None, "hi");
         let result = poll_result_for(
             &hub,
             &json!({
@@ -945,7 +995,7 @@ mod tests {
         let hub = hub();
         let start = hub.events_cursor();
         for _ in 0..1001 {
-            hub.user_typing("c1");
+            hub.user_typing(None, "c1");
         }
         let first = poll_result_for(
             &hub,
@@ -981,10 +1031,11 @@ mod tests {
         let hub = hub();
         let start = hub.events_cursor();
         let now = Utc::now() + chrono::Duration::seconds(2);
-        hub.message_arrived("c1", "fresh-1", false, now, None, "one");
-        hub.message_arrived("c1", "fresh-2", false, now, None, "two");
-        hub.message_arrived("c1", "fresh-3", false, now, None, "three");
+        hub.message_arrived(None, "c1", "fresh-1", false, now, None, "one");
+        hub.message_arrived(None, "c1", "fresh-2", false, now, None, "two");
+        hub.message_arrived(None, "c1", "fresh-3", false, now, None, "three");
         hub.message_arrived(
+            None,
             "c1",
             "expired",
             false,
@@ -1036,7 +1087,7 @@ mod tests {
         let first = hub();
         let old_cursor = cursor_from_seq(first.events_epoch(), 1);
         let restarted = hub();
-        restarted.message_arrived("c1", "m1", false, Utc::now(), None, "hi");
+        restarted.message_arrived(None, "c1", "m1", false, Utc::now(), None, "hi");
         let result = poll_result_for(
             &restarted,
             &json!({"name": "teams.message_received", "cursor": old_cursor}),
@@ -1048,7 +1099,7 @@ mod tests {
         assert_eq!(result["truncated"], true);
         assert!(result["events"].as_array().unwrap().is_empty());
         let fresh = result["cursor"].as_str().unwrap().to_owned();
-        restarted.message_arrived("c1", "m2", false, Utc::now(), None, "new");
+        restarted.message_arrived(None, "c1", "m2", false, Utc::now(), None, "new");
         let after = poll_result_for(
             &restarted,
             &json!({"name": "teams.message_received", "cursor": fresh}),
@@ -1066,7 +1117,7 @@ mod tests {
         let hub = hub();
         let start = hub.events_cursor();
         let when = Utc::now() - chrono::Duration::minutes(60);
-        hub.message_arrived("c1", "m1", false, when, None, "hi");
+        hub.message_arrived(None, "c1", "m1", false, when, None, "hi");
         let result = poll_result_for(
             &hub,
             &json!({
@@ -1161,8 +1212,8 @@ mod tests {
         let (ui, _rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = AgentHub::new(store, policy, ui);
         let start = hub.events_cursor();
-        hub.message_arrived("chat-1", "m-chat", false, Utc::now(), None, "secret");
-        hub.message_arrived("chan-1", "m-chan", false, Utc::now(), None, "channel");
+        hub.message_arrived(None, "chat-1", "m-chat", false, Utc::now(), None, "secret");
+        hub.message_arrived(None, "chan-1", "m-chan", false, Utc::now(), None, "channel");
         let result = poll_result_for(
             &hub,
             &json!({
@@ -1194,7 +1245,7 @@ mod tests {
     #[test]
     fn null_cursor_starts_from_now_without_events() {
         let hub = hub();
-        hub.message_arrived("c1", "m1", false, Utc::now(), None, "hi");
+        hub.message_arrived(None, "c1", "m1", false, Utc::now(), None, "hi");
         let result = poll_result_for(
             &hub,
             &json!({"name": "teams.message_received", "cursor": null}),

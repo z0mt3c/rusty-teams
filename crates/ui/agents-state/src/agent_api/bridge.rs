@@ -122,45 +122,51 @@ pub fn apply(
     reactions: &mut HashMap<(String, String), ReactionProposal>,
     event: UiEvent,
     pictures: Vec<ProposalPicture>,
-    store: &Store,
+    source: &AppSource,
 ) {
     match event {
         UiEvent::ProposalChanged(proposal) => {
+            let store = source.store_or_home(proposal.org.as_deref());
             proposals.insert(
-                proposal.conversation_id.clone(),
-                entry(proposal, pictures, ProposalStatus::Pending, store),
+                mcp::org_key(proposal.org.as_deref(), &proposal.conversation_id),
+                entry(proposal, pictures, ProposalStatus::Pending, &store),
             );
         }
         UiEvent::ProposalStale(proposal) => {
+            let store = source.store_or_home(proposal.org.as_deref());
             proposals.insert(
-                proposal.conversation_id.clone(),
+                mcp::org_key(proposal.org.as_deref(), &proposal.conversation_id),
                 entry(
                     proposal,
                     pictures,
                     ProposalStatus::Stale {
                         answered_at: Local::now(),
                     },
-                    store,
+                    &store,
                 ),
             );
         }
-        UiEvent::ProposalRemoved { conversation_id } => {
-            proposals.remove(&conversation_id);
+        UiEvent::ProposalRemoved {
+            org,
+            conversation_id,
+        } => {
+            proposals.remove(&mcp::org_key(org.as_deref(), &conversation_id));
         }
         UiEvent::ReactionProposalChanged(reaction) => {
             reactions.insert(
                 (
-                    reaction.conversation_id.clone(),
+                    mcp::org_key(reaction.org.as_deref(), &reaction.conversation_id),
                     reaction.message_id.clone(),
                 ),
                 reaction,
             );
         }
         UiEvent::ReactionProposalRemoved {
+            org,
             conversation_id,
             message_id,
         } => {
-            reactions.remove(&(conversation_id, message_id));
+            reactions.remove(&(mcp::org_key(org.as_deref(), &conversation_id), message_id));
         }
         UiEvent::MeetingProposalsChanged
         | UiEvent::WakeupScheduled(_)
@@ -253,10 +259,11 @@ fn locked(watch: &SharedWatch) -> std::sync::MutexGuard<'_, ReactionWatch> {
 pub async fn seed_reaction_watch(
     watch: &SharedWatch,
     hub: &AgentHub,
+    org: Option<&str>,
     store: &Arc<Store>,
     my_user_id: Option<&str>,
 ) -> bool {
-    let policy = hub.policy();
+    let policy = hub.policy().for_org(org);
     if !policy.enabled {
         locked(watch).clear();
         return true;
@@ -304,14 +311,15 @@ pub async fn reseed_if_needed(
     watch: &SharedWatch,
     seeded: &mut Option<AgentPolicy>,
     hub: &AgentHub,
+    org: Option<&str>,
     store: &Arc<Store>,
     my_user_id: Option<&str>,
 ) {
-    let policy = hub.policy();
+    let policy = hub.policy().for_org(org);
     if seeded.as_ref() == Some(&policy) {
         return;
     }
-    if seed_reaction_watch(watch, hub, store, my_user_id).await {
+    if seed_reaction_watch(watch, hub, org, store, my_user_id).await {
         *seeded = Some(policy);
     }
 }
@@ -319,16 +327,17 @@ pub async fn reseed_if_needed(
 pub fn rescan_watched(
     watch: &SharedWatch,
     hub: &AgentHub,
+    org: Option<&str>,
     store: &Store,
     my_user_id: Option<&str>,
 ) {
     let mut conversation_ids = locked(watch).known();
-    conversation_ids.extend(hub.conversations_with_pending_reactions());
+    conversation_ids.extend(hub.conversations_with_pending_reactions(org));
     conversation_ids.sort();
     conversation_ids.dedup();
     for conversation_id in conversation_ids {
-        publish_reaction_changes(watch, hub, store, &conversation_id, my_user_id);
-        expire_reaction_proposals(hub, store, &conversation_id, my_user_id);
+        publish_reaction_changes(watch, hub, org, store, &conversation_id, my_user_id);
+        expire_reaction_proposals(hub, org, store, &conversation_id, my_user_id);
     }
 }
 
@@ -358,11 +367,12 @@ fn reaction_state(store: &Store, conversation_id: &str, my_user_id: &str) -> Has
 pub fn publish_reaction_changes(
     watch: &SharedWatch,
     hub: &AgentHub,
+    org: Option<&str>,
     store: &Store,
     conversation_id: &str,
     my_user_id: Option<&str>,
 ) {
-    let policy = hub.policy();
+    let policy = hub.policy().for_org(org);
     if !(policy.enabled && policy.can_read_any_kind(conversation_id)) {
         locked(watch).forget(conversation_id);
         return;
@@ -384,6 +394,7 @@ pub fn publish_reaction_changes(
     for message_id in changed {
         if let Some(message) = found.get(&message_id) {
             hub.reaction_changed(
+                org,
                 conversation_id,
                 &message_id,
                 message_extras(message, Some(my_user_id)).reactions,
@@ -392,13 +403,15 @@ pub fn publish_reaction_changes(
     }
 }
 
+/// Only this org's proposals: another org's message is never in this cache.
 pub fn expire_reaction_proposals(
     hub: &AgentHub,
+    org: Option<&str>,
     store: &Store,
     conversation_id: &str,
     my_user_id: Option<&str>,
 ) {
-    for reaction in hub.pending_reactions(conversation_id) {
+    for reaction in hub.pending_reactions(org, conversation_id) {
         if hub.reaction_is_executing(&reaction.id) {
             continue;
         }
@@ -465,18 +478,26 @@ fn own_reactions(
         .collect()
 }
 
-pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc<AppSource>) {
+/// One per org: tags its events with `org` and reads that org's cache. Abort the returned
+/// tasks when the org closes: the second one holds the engine, so it never ends on its own.
+pub fn spawn_message_bridge(
+    engine: Arc<Engine>,
+    hub: Arc<AgentHub>,
+    source: Arc<AppSource>,
+    org: Option<String>,
+) -> Vec<tokio::task::AbortHandle> {
     let started_at = Utc::now() - CLOCK_SKEW_ALLOWANCE;
     let watch: Arc<SharedWatch> = Arc::default();
     let rescan = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(tokio::sync::Notify::new());
-    drop(runtime::spawn({
-        let (watch, hub, source, rescan, wake) = (
+    let (_, ticker) = runtime::spawn_abortable({
+        let (watch, hub, source, rescan, wake, org) = (
             watch.clone(),
             hub.clone(),
             source.clone(),
             rescan.clone(),
             wake.clone(),
+            org.clone(),
         );
         async move {
             let mut seeded: Option<AgentPolicy> = None;
@@ -490,27 +511,36 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
                 // The policy is in memory; the store and `me_id` (SQLite) only when work is due.
                 if !watch_work_due(
                     seeded.as_ref(),
-                    &hub.policy(),
+                    &hub.policy().for_org(org.as_deref()),
                     rescan.load(Ordering::SeqCst),
                 ) {
                     continue;
                 }
-                let Ok(store) = mcp::TeamsSource::store(source.as_ref()) else {
-                    continue;
+                // Only a guest org that closed has no cache here any more.
+                let Ok(store) = mcp::TeamsSource::store(source.as_ref(), org.as_deref()) else {
+                    return;
                 };
-                let my_id = mcp::TeamsSource::me_id(source.as_ref());
-                reseed_if_needed(&watch, &mut seeded, &hub, &store, my_id.as_deref()).await;
+                let my_id = mcp::TeamsSource::me_id(source.as_ref(), org.as_deref());
+                reseed_if_needed(
+                    &watch,
+                    &mut seeded,
+                    &hub,
+                    org.as_deref(),
+                    &store,
+                    my_id.as_deref(),
+                )
+                .await;
                 if rescan.swap(false, Ordering::SeqCst) {
-                    let (watch, hub) = (watch.clone(), hub.clone());
+                    let (watch, hub, org) = (watch.clone(), hub.clone(), org.clone());
                     let _ = tokio::task::spawn_blocking(move || {
-                        rescan_watched(&watch, &hub, &store, my_id.as_deref())
+                        rescan_watched(&watch, &hub, org.as_deref(), &store, my_id.as_deref())
                     })
                     .await;
                 }
             }
         }
-    }));
-    drop(runtime::spawn(async move {
+    });
+    let (_, messages) = runtime::spawn_abortable(async move {
         let mut receiver = engine.subscribe();
         let mut watermarks: HashMap<String, DateTime<Utc>> = HashMap::new();
         let mut stored_late: HashMap<String, HashSet<String>> = HashMap::new();
@@ -535,10 +565,10 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
-            let Ok(store) = mcp::TeamsSource::store(source.as_ref()) else {
+            let Ok(store) = mcp::TeamsSource::store(source.as_ref(), org.as_deref()) else {
                 continue;
             };
-            let my_id = mcp::TeamsSource::me_id(source.as_ref());
+            let my_id = mcp::TeamsSource::me_id(source.as_ref(), org.as_deref());
             let watermark = watermarks
                 .entry(conversation_id.clone())
                 .or_insert(started_at);
@@ -561,6 +591,7 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
                         .take(PREVIEW_CHARACTERS)
                         .collect();
                     hub.message_arrived(
+                        org.as_deref(),
                         &conversation_id,
                         &message.message_id,
                         sender_is_me,
@@ -573,19 +604,29 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
                     break;
                 }
             }
-            let (watch, hub, store, conversation_id) = (
+            let (watch, hub, store, conversation_id, org) = (
                 watch.clone(),
                 hub.clone(),
                 store.clone(),
                 conversation_id.clone(),
+                org.clone(),
             );
             let _ = tokio::task::spawn_blocking(move || {
-                publish_reaction_changes(&watch, &hub, &store, &conversation_id, my_id.as_deref());
-                expire_reaction_proposals(&hub, &store, &conversation_id, my_id.as_deref());
+                let org = org.as_deref();
+                publish_reaction_changes(
+                    &watch,
+                    &hub,
+                    org,
+                    &store,
+                    &conversation_id,
+                    my_id.as_deref(),
+                );
+                expire_reaction_proposals(&hub, org, &store, &conversation_id, my_id.as_deref());
             })
             .await;
         }
-    }));
+    });
+    vec![ticker, messages]
 }
 
 #[cfg(test)]
@@ -603,7 +644,7 @@ mod tests {
     use store::{MessageRecord, Store};
 
     use super::{
-        AgentHub, ReactionWatch, SharedWatch, apply, expire_reaction_proposals, locked,
+        AgentHub, AppSource, ReactionWatch, SharedWatch, apply, expire_reaction_proposals, locked,
         publish_reaction_changes, reactions_hash, rescan_watched, reseed_if_needed,
         seed_reaction_watch, watch_work_due,
     };
@@ -718,7 +759,7 @@ mod tests {
             .unwrap();
         let hub = hub_with(&store);
         let watch = SharedWatch::default();
-        publish_reaction_changes(&watch, &hub, &store, CONVERSATION, Some(ME));
+        publish_reaction_changes(&watch, &hub, None, &store, CONVERSATION, Some(ME));
         assert!(events(&hub).is_empty());
 
         store
@@ -727,7 +768,7 @@ mod tests {
                 message("theirs", "user-ada", &[("like", ME)]),
             ])
             .unwrap();
-        publish_reaction_changes(&watch, &hub, &store, CONVERSATION, Some(ME));
+        publish_reaction_changes(&watch, &hub, None, &store, CONVERSATION, Some(ME));
         let events = events(&hub);
         assert_eq!(events.len(), 1);
         let EventKind::ReactionChanged {
@@ -785,9 +826,9 @@ mod tests {
         deleted.deleted = true;
         store.upsert_messages(&[deleted]).unwrap();
 
-        expire_reaction_proposals(&hub, &store, CONVERSATION, Some(ME));
+        expire_reaction_proposals(&hub, None, &store, CONVERSATION, Some(ME));
         let pending: Vec<_> = hub
-            .pending_reactions(CONVERSATION)
+            .pending_reactions(None, CONVERSATION)
             .into_iter()
             .map(|reaction| reaction.message_id)
             .collect();
@@ -824,15 +865,15 @@ mod tests {
         })
         .unwrap();
 
-        expire_reaction_proposals(&hub, &store, CONVERSATION, Some(ME));
-        assert_eq!(hub.pending_reactions(CONVERSATION).len(), 1);
+        expire_reaction_proposals(&hub, None, &store, CONVERSATION, Some(ME));
+        assert_eq!(hub.pending_reactions(None, CONVERSATION).len(), 1);
         store
             .upsert_messages(&[message("m", "sender", &[])])
             .unwrap();
-        expire_reaction_proposals(&hub, &store, CONVERSATION, None);
-        assert_eq!(hub.pending_reactions(CONVERSATION).len(), 1);
-        expire_reaction_proposals(&hub, &store, CONVERSATION, Some(ME));
-        assert!(hub.pending_reactions(CONVERSATION).is_empty());
+        expire_reaction_proposals(&hub, None, &store, CONVERSATION, None);
+        assert_eq!(hub.pending_reactions(None, CONVERSATION).len(), 1);
+        expire_reaction_proposals(&hub, None, &store, CONVERSATION, Some(ME));
+        assert!(hub.pending_reactions(None, CONVERSATION).is_empty());
     }
 
     #[test]
@@ -861,9 +902,9 @@ mod tests {
         gone.deleted = true;
         store.upsert_messages(&[gone]).unwrap();
 
-        expire_reaction_proposals(&hub, &store, CONVERSATION, Some(ME));
+        expire_reaction_proposals(&hub, None, &store, CONVERSATION, Some(ME));
         let pending: Vec<_> = hub
-            .pending_reactions(CONVERSATION)
+            .pending_reactions(None, CONVERSATION)
             .into_iter()
             .map(|reaction| reaction.message_id)
             .collect();
@@ -881,6 +922,30 @@ mod tests {
             })
             .count();
         assert_eq!(stale, 2);
+    }
+
+    #[test]
+    fn a_guest_orgs_rescan_leaves_the_home_orgs_reaction_proposals_alone() {
+        let home = Arc::new(Store::open_in_memory().unwrap());
+        home.upsert_messages(&[message("m1", ME, &[])]).unwrap();
+        let hub = hub_with(&home);
+        hub.add_reaction_proposal(NewReactionProposal {
+            conversation_id: CONVERSATION.to_owned(),
+            message_id: "m1".to_owned(),
+            action: MessageAction::Delete,
+            ..NewReactionProposal::default()
+        })
+        .unwrap();
+        let guest = Store::open_in_memory().unwrap();
+        rescan_watched(
+            &SharedWatch::default(),
+            &hub,
+            Some("tenant-b"),
+            &guest,
+            Some(ME),
+        );
+        expire_reaction_proposals(&hub, Some("tenant-b"), &guest, CONVERSATION, Some(ME));
+        assert_eq!(hub.pending_reactions(None, CONVERSATION).len(), 1);
     }
 
     #[test]
@@ -905,19 +970,20 @@ mod tests {
             })
             .unwrap();
         let (mut proposals, mut reactions) = (HashMap::new(), HashMap::new());
+        let source = AppSource::new(store.clone());
         apply(
             &mut proposals,
             &mut reactions,
             UiEvent::ProposalChanged(proposal),
             Vec::new(),
-            &store,
+            &source,
         );
         apply(
             &mut proposals,
             &mut reactions,
             UiEvent::ReactionProposalChanged(reaction),
             Vec::new(),
-            &store,
+            &source,
         );
         assert_eq!(proposals.len(), 1);
         assert_eq!(reactions.len(), 1);
@@ -925,11 +991,12 @@ mod tests {
             &mut proposals,
             &mut reactions,
             UiEvent::ReactionProposalRemoved {
+                org: None,
                 conversation_id: CONVERSATION.to_owned(),
                 message_id: "m1".to_owned(),
             },
             Vec::new(),
-            &store,
+            &source,
         );
         assert_eq!(proposals.len(), 1);
         assert!(reactions.is_empty());
@@ -943,18 +1010,18 @@ mod tests {
         let hub = AgentHub::new(store.clone(), AgentPolicy::default(), ui);
         let watch = SharedWatch::default();
 
-        publish_reaction_changes(&watch, &hub, &store, CONVERSATION, Some(ME));
+        publish_reaction_changes(&watch, &hub, None, &store, CONVERSATION, Some(ME));
         assert!(locked(&watch).known().is_empty());
 
         hub.set_policy(enabled_policy());
-        publish_reaction_changes(&watch, &hub, &store, CONVERSATION, None);
+        publish_reaction_changes(&watch, &hub, None, &store, CONVERSATION, None);
         assert!(locked(&watch).known().is_empty());
 
-        publish_reaction_changes(&watch, &hub, &store, CONVERSATION, Some(ME));
+        publish_reaction_changes(&watch, &hub, None, &store, CONVERSATION, Some(ME));
         assert!(locked(&watch).knows(CONVERSATION));
 
         hub.set_policy(AgentPolicy::default());
-        publish_reaction_changes(&watch, &hub, &store, CONVERSATION, Some(ME));
+        publish_reaction_changes(&watch, &hub, None, &store, CONVERSATION, Some(ME));
         assert!(locked(&watch).known().is_empty());
     }
 
@@ -963,13 +1030,19 @@ mod tests {
         let store = seeded_store();
         let hub = hub_with(&store);
         let watch = SharedWatch::default();
-        assert!(run(seed_reaction_watch(&watch, &hub, &store, Some(ME))));
+        assert!(run(seed_reaction_watch(
+            &watch,
+            &hub,
+            None,
+            &store,
+            Some(ME)
+        )));
         assert!(locked(&watch).knows(CONVERSATION));
 
         store
             .upsert_messages(&[message("old", ME, &[("like", "user-ada")])])
             .unwrap();
-        publish_reaction_changes(&watch, &hub, &store, CONVERSATION, Some(ME));
+        publish_reaction_changes(&watch, &hub, None, &store, CONVERSATION, Some(ME));
         assert_eq!(events(&hub).len(), 1);
     }
 
@@ -985,13 +1058,21 @@ mod tests {
             &watch,
             &mut seeded,
             &hub,
+            None,
             &store,
             Some(ME),
         ));
         assert!(!locked(&watch).knows(CONVERSATION));
 
         hub.set_policy(enabled_policy());
-        run(reseed_if_needed(&watch, &mut seeded, &hub, &store, None));
+        run(reseed_if_needed(
+            &watch,
+            &mut seeded,
+            &hub,
+            None,
+            &store,
+            None,
+        ));
         assert!(!locked(&watch).knows(CONVERSATION));
         assert_ne!(seeded, Some(enabled_policy()));
 
@@ -999,6 +1080,7 @@ mod tests {
             &watch,
             &mut seeded,
             &hub,
+            None,
             &store,
             Some(ME),
         ));
@@ -1008,7 +1090,7 @@ mod tests {
         store
             .upsert_messages(&[message("old", ME, &[("heart", "user-ada")])])
             .unwrap();
-        publish_reaction_changes(&watch, &hub, &store, CONVERSATION, Some(ME));
+        publish_reaction_changes(&watch, &hub, None, &store, CONVERSATION, Some(ME));
         assert_eq!(events(&hub).len(), 1);
 
         hub.set_policy(AgentPolicy::default());
@@ -1016,6 +1098,7 @@ mod tests {
             &watch,
             &mut seeded,
             &hub,
+            None,
             &store,
             Some(ME),
         ));
@@ -1027,7 +1110,7 @@ mod tests {
         let store = seeded_store();
         let hub = hub_with(&store);
         let watch = SharedWatch::default();
-        run(seed_reaction_watch(&watch, &hub, &store, Some(ME)));
+        run(seed_reaction_watch(&watch, &hub, None, &store, Some(ME)));
         assert!(locked(&watch).knows(CONVERSATION));
 
         hub.set_policy(AgentPolicy {
@@ -1035,15 +1118,15 @@ mod tests {
             chats: Access::None,
             ..AgentPolicy::default()
         });
-        run(seed_reaction_watch(&watch, &hub, &store, Some(ME)));
+        run(seed_reaction_watch(&watch, &hub, None, &store, Some(ME)));
         assert!(!locked(&watch).knows(CONVERSATION));
 
         store
             .upsert_messages(&[message("old", ME, &[("like", "user-ada")])])
             .unwrap();
         hub.set_policy(enabled_policy());
-        run(seed_reaction_watch(&watch, &hub, &store, Some(ME)));
-        publish_reaction_changes(&watch, &hub, &store, CONVERSATION, Some(ME));
+        run(seed_reaction_watch(&watch, &hub, None, &store, Some(ME)));
+        publish_reaction_changes(&watch, &hub, None, &store, CONVERSATION, Some(ME));
         assert!(events(&hub).is_empty());
     }
 
@@ -1052,11 +1135,11 @@ mod tests {
         let store = seeded_store();
         let hub = hub_with(&store);
         let watch = SharedWatch::default();
-        run(seed_reaction_watch(&watch, &hub, &store, Some(ME)));
+        run(seed_reaction_watch(&watch, &hub, None, &store, Some(ME)));
         store
             .upsert_messages(&[message("old", ME, &[("like", "user-ada")])])
             .unwrap();
-        rescan_watched(&watch, &hub, &store, Some(ME));
+        rescan_watched(&watch, &hub, None, &store, Some(ME));
         assert_eq!(events(&hub).len(), 1);
     }
 
@@ -1080,8 +1163,8 @@ mod tests {
             r#"[{{"reaction_type":"like","user_id":"{ME}","user_name":null,"created_at":"{after}"}}]"#
         );
         store.upsert_messages(&[accepted]).unwrap();
-        expire_reaction_proposals(&hub, &store, CONVERSATION, Some(ME));
-        assert!(hub.pending_reactions(CONVERSATION).is_empty());
+        expire_reaction_proposals(&hub, None, &store, CONVERSATION, Some(ME));
+        assert!(hub.pending_reactions(None, CONVERSATION).is_empty());
         assert!(events(&hub).iter().any(|kind| matches!(
             kind,
             EventKind::ReactionResolved {
@@ -1143,8 +1226,8 @@ mod tests {
         let mut gone = message("m1", "user-ada", &[]);
         gone.deleted = true;
         store.upsert_messages(&[gone]).unwrap();
-        rescan_watched(&SharedWatch::default(), &hub, &store, Some(ME));
-        assert!(hub.pending_reactions(CONVERSATION).is_empty());
+        rescan_watched(&SharedWatch::default(), &hub, None, &store, Some(ME));
+        assert!(hub.pending_reactions(None, CONVERSATION).is_empty());
     }
 
     #[test]

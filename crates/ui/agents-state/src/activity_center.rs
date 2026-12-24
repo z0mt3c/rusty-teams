@@ -172,7 +172,8 @@ impl ActivityCenter {
         let Some(conversation_id) = self.selected_conversation(cx) else {
             return;
         };
-        agent_api::mark_conversation_proposals_seen(&conversation_id, cx);
+        let org = self.app.read(cx).agent_org().map(str::to_owned);
+        agent_api::mark_conversation_proposals_seen(org.as_deref(), &conversation_id, cx);
         self.mark_read_where(|entry| entry.conversation_id == conversation_id, cx);
     }
 
@@ -180,7 +181,8 @@ impl ActivityCenter {
         if let Some(conversation_id) = self.selected_conversation(cx)
             && self.in_foreground(&conversation_id, cx)
         {
-            agent_api::mark_conversation_proposals_seen(&conversation_id, cx);
+            let org = self.app.read(cx).agent_org().map(str::to_owned);
+            agent_api::mark_conversation_proposals_seen(org.as_deref(), &conversation_id, cx);
         }
         cx.notify();
     }

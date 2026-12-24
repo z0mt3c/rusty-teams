@@ -16,7 +16,7 @@ pub use hub::{
     AgentHub, CaptionLine, Event, EventKind, FreeWriting, FreeWritingAsk, MeetingOutcome,
     MeetingProposal, MessageAction, NewProposal, NewReactionProposal, Outcome, Proposal,
     ProposalFile, ProposalImage, ProposalMention, ReactionOutcome, ReactionProposal, Revision,
-    UiEvent, Wakeup, stored_attachments,
+    UiEvent, Wakeup, org_key, stored_attachments,
 };
 pub use outcomes::{LISTEN_WINDOW, UnseenOutcome};
 pub use policy::{Access, AgentPolicy, ConversationKind, DEFAULT_PORT};
@@ -27,7 +27,7 @@ pub use settings::{
 };
 pub use source::{
     BusySlot, CreatedMeeting, EncodedImage, FileInfo, ForwardedInfo, ImageInfo, ImageKind,
-    LinkInfo, Meeting, MeetingAttendee, MeetingDraft, MentionInfo, MessageExtras,
+    LinkInfo, Meeting, MeetingAttendee, MeetingDraft, MentionInfo, MessageExtras, OrgInfo,
     PersonAvailability, QuoteInfo, ReactionInfo, SourceError, SourceFuture, TeamsSource,
     Transcript, TranscriptTurn,
 };

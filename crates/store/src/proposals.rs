@@ -10,9 +10,9 @@ use crate::time::{from_millis, optional_from_millis, optional_to_millis, to_mill
 
 const PENDING_STATE: &str = "pending";
 
-const PROPOSAL_COLUMNS: &str = "id, conversation_id, reply_to_message_id, text, agent, session_id, created_at, state, resolved_at, mentions, subject, writer";
+const PROPOSAL_COLUMNS: &str = "id, conversation_id, reply_to_message_id, text, agent, session_id, created_at, state, resolved_at, mentions, subject, writer, org";
 
-const REACTION_COLUMNS: &str = "id, conversation_id, message_id, emoji, agent, session_id, created_at, state, resolved_at, action, text, mentions, writer";
+const REACTION_COLUMNS: &str = "id, conversation_id, message_id, emoji, agent, session_id, created_at, state, resolved_at, action, text, mentions, writer, org";
 
 impl Store {
     pub fn insert_agent_proposal(&self, proposal: &AgentProposalRecord) -> Result<()> {
@@ -20,7 +20,7 @@ impl Store {
         let transaction = connection.transaction()?;
         transaction.execute(
             &format!(
-                "INSERT INTO agent_proposals ({PROPOSAL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+                "INSERT INTO agent_proposals ({PROPOSAL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
             ),
             params![
                 proposal.id,
@@ -35,6 +35,7 @@ impl Store {
                 mentions_json(&proposal.mentions),
                 proposal.subject,
                 proposal.writer,
+                proposal.org,
             ],
         )?;
         replace_images(&transaction, PROPOSAL_OWNER, &proposal.id, &proposal.images)?;
@@ -126,7 +127,7 @@ impl Store {
         }
         transaction.execute(
             &format!(
-                "INSERT INTO agent_reaction_proposals ({REACTION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                "INSERT INTO agent_reaction_proposals ({REACTION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
             ),
             params![
                 reaction.id,
@@ -142,6 +143,7 @@ impl Store {
                 reaction.text,
                 mentions_json(&reaction.mentions),
                 reaction.writer,
+                reaction.org,
             ],
         )?;
         Ok(transaction.commit()?)
@@ -216,6 +218,7 @@ fn proposal_from_row(row: &Row<'_>) -> rusqlite::Result<AgentProposalRecord> {
         resolved_at: optional_from_millis(row.get(8)?),
         subject: row.get(10)?,
         writer: row.get(11)?,
+        org: row.get(12)?,
     })
 }
 
@@ -234,5 +237,6 @@ fn reaction_from_row(row: &Row<'_>) -> rusqlite::Result<AgentReactionRecord> {
         action: row.get(9)?,
         text: row.get(10)?,
         mentions: mentions_from_json(&row.get::<_, String>(11)?),
+        org: row.get(13)?,
     })
 }

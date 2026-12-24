@@ -35,7 +35,7 @@ impl ConversationView {
             return None;
         }
         let conversation_id = self.conversation_id()?;
-        if agent_api::proposal(&conversation_id, cx).is_some() {
+        if agent_api::proposal(self.agent_org(cx).as_deref(), &conversation_id, cx).is_some() {
             return None;
         }
         self.render_free_writing_bar(&conversation_id, cx)
@@ -51,7 +51,8 @@ impl ConversationView {
             return None;
         }
         let conversation_id = self.conversation_id()?;
-        let Some(entry) = agent_api::proposal(&conversation_id, cx) else {
+        let Some(entry) = agent_api::proposal(self.agent_org(cx).as_deref(), &conversation_id, cx)
+        else {
             let bars: Vec<AnyElement> = [
                 self.render_revision_bar(&conversation_id, cx),
                 (!floating_free_writing)
@@ -144,7 +145,7 @@ impl ConversationView {
         conversation_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let revision = agent_api::revision(conversation_id, cx)?;
+        let revision = agent_api::revision(self.agent_org(cx).as_deref(), conversation_id, cx)?;
         let agent = agent_api::agent_label(revision.agent.as_deref());
         let take_over = (!agent_api::revision_reaches_agent(&revision, cx)).then(|| {
             let view = cx.entity();
@@ -154,8 +155,9 @@ impl ConversationView {
             action
         });
         let conversation_id = conversation_id.to_owned();
+        let org = self.agent_org(cx);
         let dismiss: CardAction =
-            Rc::new(move |_, cx| agent_api::dismiss_revision(&conversation_id, cx));
+            Rc::new(move |_, cx| agent_api::dismiss_revision(org.as_deref(), &conversation_id, cx));
         Some(
             proposal_card::revision_bar(
                 agent,
@@ -172,7 +174,9 @@ impl ConversationView {
         let Some(conversation_id) = self.conversation_id() else {
             return;
         };
-        let Some(revision) = agent_api::revision(&conversation_id, cx) else {
+        let Some(revision) =
+            agent_api::revision(self.agent_org(cx).as_deref(), &conversation_id, cx)
+        else {
             return;
         };
         let mentions: Vec<_> = revision
@@ -209,7 +213,7 @@ impl ConversationView {
             window,
             cx,
         ) {
-            agent_api::dismiss_revision(&conversation_id, cx);
+            agent_api::dismiss_revision(self.agent_org(cx).as_deref(), &conversation_id, cx);
         }
     }
 
@@ -253,7 +257,13 @@ impl ConversationView {
         if text.is_empty() {
             return;
         }
-        agent_api::request_revision(&conversation_id, &feedback.proposal_id, &text, cx);
+        agent_api::request_revision(
+            self.agent_org(cx).as_deref(),
+            &conversation_id,
+            &feedback.proposal_id,
+            &text,
+            cx,
+        );
         self.close_feedback(window, cx);
     }
 
@@ -267,11 +277,13 @@ impl ConversationView {
         conversation_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let grant = agent_api::free_writing(conversation_id, cx)?;
+        let grant = agent_api::free_writing(self.agent_org(cx).as_deref(), conversation_id, cx)?;
         let agent = agent_api::agent_label(grant.agent.as_deref());
         let conversation_id = conversation_id.to_owned();
-        let stop: CardAction =
-            Rc::new(move |_, cx| agent_api::stop_free_writing(&conversation_id, cx));
+        let org = self.agent_org(cx);
+        let stop: CardAction = Rc::new(move |_, cx| {
+            agent_api::stop_free_writing(org.as_deref(), &conversation_id, cx)
+        });
         Some(proposal_card::free_writing_bar(agent, grant.until, stop).into_any_element())
     }
 
@@ -288,15 +300,19 @@ impl ConversationView {
             return;
         };
         match event {
-            ComposerEvent::Typing(true) => agent_api::user_typing(&conversation_id, cx),
-            ComposerEvent::Submit(_) => agent_api::user_sent(&conversation_id, cx),
+            ComposerEvent::Typing(true) => {
+                agent_api::user_typing(self.agent_org(cx).as_deref(), &conversation_id, cx)
+            }
+            ComposerEvent::Submit(_) => {
+                agent_api::user_sent(self.agent_org(cx).as_deref(), &conversation_id, cx)
+            }
             _ => {}
         }
     }
 
     fn pending_proposal(&self, cx: &App) -> Option<(String, ProposalEntry)> {
         let conversation_id = self.conversation_id()?;
-        let entry = agent_api::proposal(&conversation_id, cx)?;
+        let entry = agent_api::proposal(self.agent_org(cx).as_deref(), &conversation_id, cx)?;
         Some((conversation_id, entry))
     }
 
@@ -314,7 +330,7 @@ impl ConversationView {
             None
         };
         if let Some(reason) = refusal {
-            agent_api::fail_proposal(&conversation_id, reason, cx);
+            agent_api::fail_proposal(self.agent_org(cx).as_deref(), &conversation_id, reason, cx);
             return;
         }
         if needs_upload(&entry, destination) {
@@ -348,7 +364,12 @@ impl ConversationView {
             Some(root_id) => self.send_in_thread(root_id, outgoing, window, cx),
             None => self.send(outgoing, window, cx),
         }
-        agent_api::resolve_proposal(&conversation_id, Outcome::Sent, cx);
+        agent_api::resolve_proposal(
+            self.agent_org(cx).as_deref(),
+            &conversation_id,
+            Outcome::Sent,
+            cx,
+        );
     }
 
     /// The composer uploads right away and replaces what it holds.
@@ -444,7 +465,12 @@ impl ConversationView {
             cx,
         );
         if loaded && !uploads {
-            agent_api::resolve_proposal(&conversation_id, Outcome::Edited, cx);
+            agent_api::resolve_proposal(
+                self.agent_org(cx).as_deref(),
+                &conversation_id,
+                Outcome::Edited,
+                cx,
+            );
         }
     }
 
@@ -500,7 +526,12 @@ impl ConversationView {
 
     fn discard_proposal(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(conversation_id) = self.conversation_id() {
-            agent_api::resolve_proposal(&conversation_id, Outcome::Discarded, cx);
+            agent_api::resolve_proposal(
+                self.agent_org(cx).as_deref(),
+                &conversation_id,
+                Outcome::Discarded,
+                cx,
+            );
         }
     }
 
@@ -542,6 +573,7 @@ impl ConversationView {
             ReactionAttempt::Blocked => return,
         };
         agent_api::resolve_reaction_proposal(
+            self.agent_org(cx).as_deref(),
             &conversation_id,
             message_id,
             proposal_id,
@@ -560,9 +592,10 @@ impl ConversationView {
         let Some(conversation_id) = self.conversation_id() else {
             return;
         };
-        let Some(proposal) = agent_api::reaction_proposals(&conversation_id, cx)
-            .remove(message_id)
-            .filter(|pending| pending.id == proposal_id)
+        let Some(proposal) =
+            agent_api::reaction_proposals(self.agent_org(cx).as_deref(), &conversation_id, cx)
+                .remove(message_id)
+                .filter(|pending| pending.id == proposal_id)
         else {
             return;
         };
@@ -614,6 +647,7 @@ impl ConversationView {
     ) {
         if let Some(conversation_id) = self.conversation_id() {
             agent_api::resolve_reaction_proposal(
+                self.agent_org(cx).as_deref(),
                 &conversation_id,
                 message_id,
                 proposal_id,
@@ -630,7 +664,7 @@ impl ConversationView {
         proposal_id: &str,
         cx: &App,
     ) -> bool {
-        agent_api::reaction_proposals(conversation_id, cx)
+        agent_api::reaction_proposals(self.agent_org(cx).as_deref(), conversation_id, cx)
             .get(message_id)
             .is_some_and(|pending| pending.id == proposal_id)
     }
@@ -643,6 +677,7 @@ impl ConversationView {
     ) {
         if let Some(conversation_id) = self.conversation_id() {
             agent_api::resolve_reaction_proposal(
+                self.agent_org(cx).as_deref(),
                 &conversation_id,
                 message_id,
                 proposal_id,
@@ -656,7 +691,8 @@ impl ConversationView {
         let Some(conversation_id) = self.conversation_id() else {
             return HashSet::new();
         };
-        let latest = agent_api::reaction_proposals(&conversation_id, cx);
+        let latest =
+            agent_api::reaction_proposals(self.agent_org(cx).as_deref(), &conversation_id, cx);
         let mut shown = self.reaction_proposals.borrow_mut();
         let changed = latest
             .iter()

@@ -58,6 +58,11 @@ impl AppState {
         self.orgs.current()
     }
 
+    /// This state's org as agent state names it: the guest org's tenant id, `None` for home.
+    pub fn agent_org(&self) -> Option<&str> {
+        self.orgs.active_guest().map(|org| org.id.as_str())
+    }
+
     /// A guest org has no calendar for the account, like in Teams.
     pub fn calendar_available(&self) -> bool {
         self.orgs.active_guest().is_none() && self.mode.capabilities().calendar()
@@ -158,6 +163,7 @@ impl AppState {
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         self.shown = shown;
         if shown {
+            self.loaded_for_agents = false;
             // Another org may have changed these shared settings while this one was hidden.
             self.weekly_pause = crate::notify::pause::WeeklyPause::load(&self.store);
             self.notifications_paused_until = crate::notify::pause::load(&self.store);

@@ -1,11 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rand::RngCore;
 use store::Store;
 
 use crate::policy::{Access, AgentPolicy, DEFAULT_PORT};
 
+/// The home org's permissions and the global switches.
 const SETTINGS_KEY: &str = "mcp.settings";
+/// Guest orgs' permissions: a `[tenant id]` line, then the same lines as `SETTINGS_KEY`.
+const ORG_SETTINGS_KEY: &str = "mcp.org_settings";
 /// Before 0.6.2 the policy shared this key with the agent settings, so each save erased the other.
 const LEGACY_SETTINGS_KEY: &str = "agents.settings";
 const TOKEN_KEY: &str = "agents.token";
@@ -14,6 +17,14 @@ const ALL_KEYWORD: &str = "all";
 const SELECTED_PREFIX: &str = "selected:";
 
 pub fn load(store: &Store) -> AgentPolicy {
+    let mut policy = load_home(store);
+    if let Some(text) = store.meta(ORG_SETTINGS_KEY).ok().flatten() {
+        policy.orgs = parse_orgs(&text);
+    }
+    policy
+}
+
+fn load_home(store: &Store) -> AgentPolicy {
     if let Some(text) = store.meta(SETTINGS_KEY).ok().flatten() {
         return parse(&text);
     }
@@ -32,6 +43,7 @@ pub fn load(store: &Store) -> AgentPolicy {
 
 pub fn save(store: &Store, policy: &AgentPolicy) {
     let _ = store.set_meta(SETTINGS_KEY, &serialize(policy));
+    let _ = store.set_meta(ORG_SETTINGS_KEY, &serialize_orgs(&policy.orgs));
 }
 
 pub fn load_or_create_token(store: &Store) -> store::Result<String> {
@@ -98,6 +110,36 @@ fn serialize(policy: &AgentPolicy) -> String {
     .join("\n")
 }
 
+fn serialize_orgs(orgs: &BTreeMap<String, AgentPolicy>) -> String {
+    orgs.iter()
+        .map(|(tenant_id, policy)| format!("[{tenant_id}]\n{}", serialize(policy)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn parse_orgs(text: &str) -> BTreeMap<String, AgentPolicy> {
+    let mut orgs = BTreeMap::new();
+    let mut current: Option<(String, String)> = None;
+    for line in text.lines() {
+        if let Some(tenant_id) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            if let Some((tenant_id, lines)) = current.take() {
+                orgs.insert(tenant_id, parse(&lines));
+            }
+            current = Some((tenant_id.to_owned(), String::new()));
+        } else if let Some((_, lines)) = &mut current {
+            lines.push_str(line);
+            lines.push('\n');
+        }
+    }
+    if let Some((tenant_id, lines)) = current {
+        orgs.insert(tenant_id, parse(&lines));
+    }
+    orgs
+}
+
 fn parse(text: &str) -> AgentPolicy {
     let mut policy = AgentPolicy::default();
     for line in text.lines() {
@@ -148,6 +190,7 @@ mod tests {
             transcripts: true,
             meetings: true,
             granted: BTreeSet::new(),
+            orgs: BTreeMap::new(),
         };
         assert_eq!(parse(&serialize(&policy)), policy);
     }
@@ -157,6 +200,52 @@ mod tests {
         let policy = parse("calendar=false\ncalendar_details=true");
         assert!(!policy.calendar);
         assert!(!policy.calendar_details);
+    }
+
+    #[test]
+    fn existing_settings_stay_the_home_orgs_and_guests_start_closed() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set_meta(SETTINGS_KEY, "enabled=true\nchats=all\nwrite=true")
+            .unwrap();
+        let policy = load(&store);
+        assert!(policy.enabled && policy.write);
+        assert_eq!(policy.chats, Access::All);
+        assert!(policy.orgs.is_empty());
+        assert!(!policy.for_org(Some("tenant-b")).can_read_any_kind("c1"));
+        assert!(policy.for_org(None).can_read_any_kind("c1"));
+    }
+
+    #[test]
+    fn guest_orgs_save_and_load_beside_the_home_org() {
+        let store = Store::open_in_memory().unwrap();
+        let mut policy = AgentPolicy {
+            enabled: true,
+            chats: Access::All,
+            ..AgentPolicy::default()
+        };
+        policy.orgs.insert(
+            "tenant-b".to_owned(),
+            AgentPolicy {
+                enabled: true,
+                chats: Access::Selected(BTreeSet::from(["19:b@thread.v2".to_owned()])),
+                write: true,
+                review: false,
+                ..AgentPolicy::default()
+            },
+        );
+        policy
+            .orgs
+            .insert("tenant-c".to_owned(), AgentPolicy::default());
+        save(&store, &policy);
+        assert_eq!(load(&store), policy);
+        assert_eq!(
+            parse(&store.meta(SETTINGS_KEY).unwrap().unwrap()),
+            AgentPolicy {
+                orgs: BTreeMap::new(),
+                ..policy.clone()
+            }
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use mcp::{
     Access, AgentHub, AgentPolicy, BusySlot, CreatedMeeting, EncodedImage, FileInfo, ForwardedInfo,
     ImageInfo, ImageKind, LinkInfo, Meeting, MeetingAttendee, MeetingDraft, MeetingOutcome,
-    MentionInfo, MessageAction, MessageExtras, Outcome, PersonAvailability, QuoteInfo,
+    MentionInfo, MessageAction, MessageExtras, OrgInfo, Outcome, PersonAvailability, QuoteInfo,
     ReactionInfo, ServerHandle, SourceError, SourceFuture, TeamsSource, Transcript, TranscriptTurn,
 };
 use rmcp::model::{
@@ -45,22 +45,63 @@ const PIXEL_PNG: [u8; 67] = [
     0x42, 0x60, 0x82,
 ];
 
+const HOME_ORG: &str = "aaaaaaaa-0000-0000-0000-000000000001";
+const GUEST_ORG: &str = "bbbbbbbb-0000-0000-0000-000000000002";
+const GUEST_ORG_NAME: &str = "Contoso Guest";
+const GUEST_CHAT: &str = "19:guest@thread.v2";
+/// Another guest org under the same name, never opened.
+const TWIN_ORG: &str = "cccccccc-0000-0000-0000-000000000003";
+
 struct FakeSource {
     store: Arc<Store>,
     /// The longest calendar interval the fake serves; longer reads fail.
     calendar_limit: Option<chrono::Duration>,
+    /// The guest org's cache; `None` while it was not opened in this run.
+    guest: Option<Arc<Store>>,
 }
 
 impl TeamsSource for FakeSource {
-    fn store(&self) -> Result<Arc<Store>, SourceError> {
-        Ok(self.store.clone())
+    fn orgs(&self) -> Vec<OrgInfo> {
+        vec![
+            OrgInfo {
+                id: HOME_ORG.to_owned(),
+                name: "Example Home".to_owned(),
+                home: true,
+                loaded: true,
+            },
+            OrgInfo {
+                id: GUEST_ORG.to_owned(),
+                name: GUEST_ORG_NAME.to_owned(),
+                home: false,
+                loaded: self.guest.is_some(),
+            },
+            OrgInfo {
+                id: TWIN_ORG.to_owned(),
+                name: GUEST_ORG_NAME.to_owned(),
+                home: false,
+                loaded: false,
+            },
+        ]
     }
 
-    fn me_id(&self) -> Option<String> {
+    fn store(&self, org: Option<&str>) -> Result<Arc<Store>, SourceError> {
+        match org {
+            None => Ok(self.store.clone()),
+            Some(GUEST_ORG) => self.guest.clone().ok_or(SourceError::NotConnected),
+            Some(_) => Err(SourceError::NotConnected),
+        }
+    }
+
+    fn me_id(&self, _org: Option<&str>) -> Option<String> {
         Some("user-me".to_owned())
     }
 
-    fn message_extras(&self, message: &MessageRecord, _my_user_id: Option<&str>) -> MessageExtras {
+    fn message_extras(
+        &self,
+        _org: Option<&str>,
+        message: &MessageRecord,
+        _my_user_id: Option<&str>,
+    ) -> MessageExtras {
         let text = store::plain_text(&message.body_html);
         if message.message_id != RICH_MESSAGE {
             return MessageExtras {
@@ -113,6 +154,7 @@ impl TeamsSource for FakeSource {
 
     fn image<'a>(
         &'a self,
+        _org: Option<&'a str>,
         _message: &'a MessageRecord,
         _image_id: &'a str,
         _max_edge: u32,
@@ -178,7 +220,11 @@ impl TeamsSource for FakeSource {
         markdown.to_owned()
     }
 
-    fn refresh_recent(&self, _conversation_ids: Vec<String>) -> SourceFuture<'_, ()> {
+    fn refresh_recent<'a>(
+        &'a self,
+        _org: Option<&'a str>,
+        _conversation_ids: Vec<String>,
+    ) -> SourceFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 
@@ -186,12 +232,13 @@ impl TeamsSource for FakeSource {
         matches!(emoji, "\u{1F44D}" | "\u{2764}")
     }
 
-    fn calendar(
-        &self,
+    fn calendar<'a>(
+        &'a self,
+        _org: Option<&'a str>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         include_details: bool,
-    ) -> SourceFuture<'_, Vec<Meeting>> {
+    ) -> SourceFuture<'a, Vec<Meeting>> {
         let meeting_on = |day: u32, title: &str, hour: u32, chat_id: &str| Meeting {
             title: title.to_owned(),
             start: Utc.with_ymd_and_hms(2026, 10, day, hour, 0, 0).unwrap(),
@@ -263,12 +310,13 @@ impl TeamsSource for FakeSource {
         })
     }
 
-    fn availability(
-        &self,
+    fn availability<'a>(
+        &'a self,
+        _org: Option<&'a str>,
         emails: Vec<String>,
         start: DateTime<Utc>,
         _end: DateTime<Utc>,
-    ) -> SourceFuture<'_, Vec<PersonAvailability>> {
+    ) -> SourceFuture<'a, Vec<PersonAvailability>> {
         Box::pin(async move {
             Ok(emails
                 .into_iter()
@@ -285,7 +333,11 @@ impl TeamsSource for FakeSource {
         })
     }
 
-    fn create_meeting(&self, _draft: MeetingDraft) -> SourceFuture<'_, CreatedMeeting> {
+    fn create_meeting<'a>(
+        &'a self,
+        _org: Option<&'a str>,
+        _draft: MeetingDraft,
+    ) -> SourceFuture<'a, CreatedMeeting> {
         Box::pin(async {
             Ok(CreatedMeeting {
                 join_url: Some("https://teams.example/new".to_owned()),
@@ -293,7 +345,11 @@ impl TeamsSource for FakeSource {
         })
     }
 
-    fn transcript<'a>(&'a self, meeting_chat_id: &'a str) -> SourceFuture<'a, Transcript> {
+    fn transcript<'a>(
+        &'a self,
+        _org: Option<&'a str>,
+        meeting_chat_id: &'a str,
+    ) -> SourceFuture<'a, Transcript> {
         Box::pin(async move {
             if meeting_chat_id != MEETING_CHAT {
                 return Err(SourceError::Failed(
@@ -316,6 +372,7 @@ impl TeamsSource for FakeSource {
 
     fn recording_transcript<'a>(
         &'a self,
+        _org: Option<&'a str>,
         _meeting_chat_id: &'a str,
         recording: SavedRecording,
     ) -> SourceFuture<'a, Transcript> {
@@ -378,7 +435,7 @@ impl Harness {
     }
 
     async fn start_with(write: bool, calendar: bool, transcripts: bool) -> Harness {
-        Harness::start_limited(write, calendar, false, transcripts, None).await
+        Harness::start_full(write, calendar, false, transcripts, None, None, None).await
     }
 
     async fn start_with_details(
@@ -387,7 +444,16 @@ impl Harness {
         calendar_details: bool,
         transcripts: bool,
     ) -> Harness {
-        Harness::start_limited(write, calendar, calendar_details, transcripts, None).await
+        Harness::start_full(
+            write,
+            calendar,
+            calendar_details,
+            transcripts,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn start_limited(
@@ -397,9 +463,40 @@ impl Harness {
         transcripts: bool,
         calendar_limit: Option<chrono::Duration>,
     ) -> Harness {
+        Harness::start_full(
+            write,
+            calendar,
+            calendar_details,
+            transcripts,
+            calendar_limit,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// `guest` is what the guest org shares, `guest_store` its cache once it is open.
+    async fn start_with_guest(guest: Option<AgentPolicy>, loaded: bool) -> Harness {
+        let guest_store = loaded.then(|| {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            seed_guest(&store);
+            store
+        });
+        Harness::start_full(true, false, false, false, None, guest, guest_store).await
+    }
+
+    async fn start_full(
+        write: bool,
+        calendar: bool,
+        calendar_details: bool,
+        transcripts: bool,
+        calendar_limit: Option<chrono::Duration>,
+        guest: Option<AgentPolicy>,
+        guest_store: Option<Arc<Store>>,
+    ) -> Harness {
         let store = Arc::new(Store::open_in_memory().unwrap());
         seed(&store);
-        let policy = AgentPolicy {
+        let mut policy = AgentPolicy {
             enabled: true,
             chats: Access::Selected(BTreeSet::from([
                 ALLOWED_CHAT.to_owned(),
@@ -414,6 +511,9 @@ impl Harness {
             transcripts,
             ..AgentPolicy::default()
         };
+        if let Some(guest) = guest {
+            policy.orgs.insert(GUEST_ORG.to_owned(), guest);
+        }
         let (ui, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let hub = AgentHub::new(store.clone(), policy, ui);
         let server = mcp::start(
@@ -421,6 +521,7 @@ impl Harness {
             Arc::new(FakeSource {
                 store: store.clone(),
                 calendar_limit,
+                guest: guest_store,
             }),
             0,
             TOKEN.to_owned(),
@@ -660,6 +761,34 @@ fn recording_event_lasting(
     }
 }
 
+fn seed_guest(store: &Store) {
+    let time = Utc.with_ymd_and_hms(2026, 10, 6, 9, 30, 0).unwrap();
+    store
+        .upsert_chats(&[ChatRecord {
+            id: GUEST_CHAT.to_owned(),
+            kind: "group".to_owned(),
+            title: "Guest project".to_owned(),
+            last_message_at: Some(time),
+            ..ChatRecord::default()
+        }])
+        .unwrap();
+    store
+        .upsert_messages(&[MessageRecord {
+            conversation_id: GUEST_CHAT.to_owned(),
+            message_id: "g1".to_owned(),
+            sender_id: Some("user-gus".to_owned()),
+            sender_name: Some("Gus Guest".to_owned()),
+            created_at: time,
+            body_html: "<p>guest budget</p>".to_owned(),
+            attachments_json: "[]".to_owned(),
+            reactions_json: "[]".to_owned(),
+            mentions_json: "[]".to_owned(),
+            links_json: "[]".to_owned(),
+            ..MessageRecord::default()
+        }])
+        .unwrap();
+}
+
 async fn call(
     client: &RunningService<rmcp::RoleClient, ClientConfig>,
     tool: &'static str,
@@ -715,7 +844,7 @@ async fn raw_status(addr: std::net::SocketAddr, host: &str, authorization: Optio
 }
 
 #[tokio::test]
-async fn lists_all_seventeen_tools_and_marks_reads_read_only() {
+async fn lists_all_eighteen_tools_and_marks_reads_read_only() {
     let harness = Harness::start(true).await;
     let client = harness.client().await;
     let tools = client.list_all_tools().await.unwrap();
@@ -761,6 +890,7 @@ async fn lists_all_seventeen_tools_and_marks_reads_read_only() {
             "list_channels",
             "list_chats",
             "list_meetings",
+            "list_orgs",
             "read_messages",
             "recent_messages",
             "remove_reaction",
@@ -998,6 +1128,7 @@ async fn serves_mcp_events_poll_subscriptions() {
     let cursor = start.0["cursor"].as_str().unwrap().to_owned();
 
     harness.hub.message_arrived(
+        None,
         ALLOWED_CHAT,
         "m-event",
         false,
@@ -1006,6 +1137,7 @@ async fn serves_mcp_events_poll_subscriptions() {
         "hello event",
     );
     harness.hub.message_arrived(
+        None,
         HIDDEN_CHAT,
         "m-hidden",
         false,
@@ -1149,7 +1281,7 @@ async fn read_messages_respects_scope_and_paging() {
     .await;
     assert!(is_error);
     assert!(
-        text.contains("conversation not found or not allowed"),
+        text.contains("conversation not found in org Example Home or not allowed"),
         "{text}"
     );
     let (is_error, unknown) = call(
@@ -1311,7 +1443,13 @@ async fn without_review_messages_and_reactions_go_out_directly() {
     assert!(!is_error, "{body}");
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["state"], "sending");
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).unwrap().direct);
+    assert!(
+        harness
+            .hub
+            .pending_proposal(None, ALLOWED_CHAT)
+            .unwrap()
+            .direct
+    );
 }
 
 #[tokio::test]
@@ -1323,10 +1461,11 @@ async fn an_agent_asks_for_a_window_and_writes_freely_once_it_is_granted() {
     assert!(!is_error, "{body}");
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["state"], "pending");
-    let pending = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let pending = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(pending.free_writing_ask.as_ref().unwrap().minutes, 480);
 
     harness.hub.grant_free_writing(
+        None,
         ALLOWED_CHAT,
         chrono::Utc::now() + chrono::Duration::minutes(30),
         pending.writer.clone(),
@@ -1359,6 +1498,7 @@ async fn an_agent_asks_for_a_window_and_writes_freely_once_it_is_granted() {
             None,
         )]));
     harness.hub.grant_free_writing(
+        None,
         ALLOWED_CHAT,
         chrono::Utc::now() + chrono::Duration::minutes(30),
         Some("session:app-run".to_owned()),
@@ -1434,9 +1574,10 @@ async fn a_claimed_session_id_never_borrows_another_runs_window() {
     });
     let (error, body) = call(&first, "write_message", args.clone()).await;
     assert!(!error, "{body}");
-    let pending = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let pending = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(pending.writer.as_deref(), Some("session:first"));
     harness.hub.grant_free_writing(
+        None,
         ALLOWED_CHAT,
         Utc::now() + chrono::Duration::minutes(5),
         pending.writer.clone(),
@@ -1483,8 +1624,11 @@ async fn write_is_refused_when_turned_off_or_out_of_scope() {
     )
     .await;
     assert!(is_error);
-    assert!(text.contains("not found or not allowed"), "{text}");
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_none());
+    assert!(
+        text.contains("not found in org Example Home or not allowed"),
+        "{text}"
+    );
+    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).is_none());
 }
 
 #[tokio::test]
@@ -1498,6 +1642,7 @@ async fn a_second_server_on_the_same_port_reports_it_clearly() {
         Arc::new(FakeSource {
             store,
             calendar_limit: None,
+            guest: None,
         }),
         harness.server.addr.port(),
         TOKEN.to_owned(),
@@ -1906,7 +2051,10 @@ async fn get_transcript_returns_turns_and_live_captions() {
     )
     .await;
     assert!(is_error);
-    assert!(text.contains("not found or not allowed"), "{text}");
+    assert!(
+        text.contains("not found in org Example Home or not allowed"),
+        "{text}"
+    );
 
     let live_chat = LIVE_MEETING_CHAT;
     let (is_error, text) = call(
@@ -2305,7 +2453,7 @@ async fn write_keeps_mentions_in_text_order() {
     )
     .await;
     assert!(!is_error, "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     let mentions: Vec<(&str, &str)> = proposal
         .mentions
         .iter()
@@ -2355,7 +2503,7 @@ async fn write_rejects_mentions_that_do_not_fit_the_text_or_the_chat() {
     .await;
     assert!(!is_error, "{body}");
     harness.hub.resolve(
-        &harness.hub.pending_proposal(ALLOWED_CHAT).unwrap().id,
+        &harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap().id,
         Outcome::Discarded,
     );
 
@@ -2363,7 +2511,7 @@ async fn write_rejects_mentions_that_do_not_fit_the_text_or_the_chat() {
     let text = write_error(&client, base("hi @Ada Example", json!([blank]))).await;
     assert!(text.contains("user_id and a name"), "{text}");
 
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_none());
+    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).is_none());
 
     let (is_error, body) = call(
         &client,
@@ -2403,7 +2551,7 @@ async fn write_accepts_documents_alone_or_alongside_text_and_images() {
     )
     .await;
     assert!(!error, "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert!(proposal.text.is_empty());
     assert!(!proposal.direct);
     assert_eq!(proposal.files.len(), 4);
@@ -2416,7 +2564,7 @@ async fn write_accepts_documents_alone_or_alongside_text_and_images() {
     )
     .await;
     assert!(!error, "{body}");
-    let post = harness.hub.pending_proposal(CHANNEL).unwrap();
+    let post = harness.hub.pending_proposal(None, CHANNEL).unwrap();
     assert_eq!(post.files[0].name, "notes.md");
     assert_eq!(post.images.len(), 1);
     assert_eq!(post.subject.as_deref(), Some("Report"));
@@ -2448,7 +2596,11 @@ async fn a_file_on_this_computer_is_attached_by_its_path() {
     .await;
     assert!(!error, "{body}");
     std::fs::write(&notes, "# Changed after the review").unwrap();
-    let files = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap().files;
+    let files = harness
+        .hub
+        .pending_proposal(None, ALLOWED_CHAT)
+        .unwrap()
+        .files;
     assert_eq!(files[0].name, "Notas a\u{f1}o 2026.md");
     assert_eq!(files[0].path, Some(shown(std::path::Path::new(&notes))));
     assert_eq!(files[0].bytes.as_slice(), b"# Reviewed");
@@ -2496,7 +2648,7 @@ async fn the_draft_names_the_real_file_behind_a_path() {
         let message = json!({"conversation_id": ALLOWED_CHAT, "files": [{"path": path}]});
         let (error, body) = call(&client, "write_message", message).await;
         assert!(!error, "{}: {body}", path.display());
-        let draft = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+        let draft = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
         assert_eq!(draft.files[0].name, "key.txt", "{}", path.display());
         assert_eq!(draft.files[0].path, Some(shown(&key)), "{}", path.display());
     }
@@ -2520,7 +2672,7 @@ async fn a_file_read_from_this_computer_always_waits_for_the_user() {
     assert!(!error, "{body}");
     let result: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(result["state"], "pending");
-    let draft = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let draft = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert!(!draft.direct);
     let next = json!({"conversation_id": ALLOWED_CHAT, "text": "nothing is uploading"});
     let (error, body) = call(&client, "write_message", next).await;
@@ -2579,7 +2731,7 @@ async fn a_path_that_is_not_a_plain_local_file_is_refused() {
         let text = write_error(&client, message).await;
         assert!(text.contains(reason), "{files}: {text}");
     }
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_none());
+    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).is_none());
 }
 
 /// Opening a share would sign in to a server the agent picked.
@@ -2618,7 +2770,13 @@ async fn documents_follow_the_existing_write_and_review_permissions() {
     assert!(!error, "{body}");
     let result: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(result["state"], "sending");
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).unwrap().direct);
+    assert!(
+        harness
+            .hub
+            .pending_proposal(None, ALLOWED_CHAT)
+            .unwrap()
+            .direct
+    );
 }
 
 #[tokio::test]
@@ -2629,7 +2787,7 @@ async fn a_message_after_a_file_waits_for_the_upload() {
         json!({"conversation_id":ALLOWED_CHAT, "files":[{"name":"notes.md","data_base64":"YQ=="}]});
     let (error, body) = call(&client, "write_message", file).await;
     assert!(!error, "{body}");
-    let uploading = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let uploading = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert!(harness.hub.begin_upload(&uploading));
     let text = json!({"conversation_id":ALLOWED_CHAT, "text":"here it is"});
     let refusal = write_error(&client, text.clone()).await;
@@ -2666,7 +2824,11 @@ async fn invalid_files_do_not_replace_a_pending_message() {
         .await;
     }
     assert_eq!(
-        harness.hub.pending_proposal(ALLOWED_CHAT).unwrap().text,
+        harness
+            .hub
+            .pending_proposal(None, ALLOWED_CHAT)
+            .unwrap()
+            .text,
         "keep me"
     );
 }
@@ -2686,7 +2848,7 @@ async fn write_stores_four_images_of_four_megabytes() {
     )
     .await;
     assert!(!is_error, "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(proposal.images.len(), 4);
     assert_eq!(proposal.images[0].name, "image-1.png");
     assert_eq!(proposal.images[3].mime_type, "image/png");
@@ -2742,7 +2904,7 @@ async fn write_rejects_bad_images() {
     let text = write_error(&client, with_images(vec![broken])).await;
     assert!(text.contains("not valid base64"), "{text}");
 
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_none());
+    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).is_none());
 }
 
 #[tokio::test]
@@ -2822,7 +2984,7 @@ async fn reaction_proposal_resolution_reaches_wait_for_event() {
     let body = json_of(&body);
     assert_eq!(body["state"], "pending");
     let proposal_id = body["proposal_id"].as_str().unwrap();
-    assert_eq!(harness.hub.pending_reactions(ALLOWED_CHAT).len(), 1);
+    assert_eq!(harness.hub.pending_reactions(None, ALLOWED_CHAT).len(), 1);
     assert!(
         harness
             .hub
@@ -2854,8 +3016,8 @@ async fn a_message_and_a_reaction_proposal_stay_pending_side_by_side() {
     )
     .await;
     assert!(!is_error, "{body}");
-    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_some());
-    assert_eq!(harness.hub.pending_reactions(ALLOWED_CHAT).len(), 1);
+    assert!(harness.hub.pending_proposal(None, ALLOWED_CHAT).is_some());
+    assert_eq!(harness.hub.pending_reactions(None, ALLOWED_CHAT).len(), 1);
     assert_eq!(harness.store.pending_agent_proposals().unwrap().len(), 1);
     assert_eq!(harness.store.pending_agent_reactions().unwrap().len(), 1);
 }
@@ -2868,7 +3030,7 @@ async fn add_reaction_checks_scope_message_and_emoji() {
     let cases = [
         (
             reaction(HIDDEN_CHAT, "m3", "\u{1F44D}"),
-            "not found or not allowed",
+            "not found in org Example Home or not allowed",
         ),
         (
             reaction(ALLOWED_CHAT, "m3", "\u{1F44D}"),
@@ -2884,7 +3046,7 @@ async fn add_reaction_checks_scope_message_and_emoji() {
         assert!(is_error, "{text}");
         assert!(text.contains(expected), "{text}");
     }
-    assert!(harness.hub.pending_reactions(ALLOWED_CHAT).is_empty());
+    assert!(harness.hub.pending_reactions(None, ALLOWED_CHAT).is_empty());
 
     let mut deleted = harness
         .store
@@ -2920,6 +3082,7 @@ async fn reaction_changes_reach_wait_for_event() {
     let client = harness.client().await;
     let cursor = event_cursor(&client).await;
     harness.hub.reaction_changed(
+        None,
         ALLOWED_CHAT,
         "m2",
         vec![ReactionInfo {
@@ -2928,7 +3091,9 @@ async fn reaction_changes_reach_wait_for_event() {
             mine: false,
         }],
     );
-    harness.hub.reaction_changed(HIDDEN_CHAT, "m3", Vec::new());
+    harness
+        .hub
+        .reaction_changed(None, HIDDEN_CHAT, "m3", Vec::new());
     let events = next_events(&client, cursor).await;
     let events = events["events"].as_array().unwrap();
     assert_eq!(events.len(), 1);
@@ -3033,7 +3198,7 @@ async fn an_exact_full_name_is_mentioned_without_the_mentions_parameter() {
     .await;
     assert!(!is_error, "{body}");
     assert!(json_of(&body).get("not_mentioned").is_none(), "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(
         mention_ids(&proposal),
         [("user-ada", "ada example"), ("user-bob", "Bob Sample")]
@@ -3055,7 +3220,7 @@ async fn explicit_and_automatic_mentions_merge_in_text_order_without_duplicates(
     )
     .await;
     assert!(!is_error, "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(
         mention_ids(&proposal),
         [("user-bob", "Bob Sample"), ("user-ada", "Ada Example")]
@@ -3076,7 +3241,7 @@ async fn a_first_name_alone_is_not_mentioned_but_reported() {
     assert!(
         harness
             .hub
-            .pending_proposal(ALLOWED_CHAT)
+            .pending_proposal(None, ALLOWED_CHAT)
             .unwrap()
             .mentions
             .is_empty()
@@ -3117,7 +3282,7 @@ async fn people_with_the_same_name_are_not_mentioned_and_are_reported() {
     )
     .await;
     assert!(!is_error, "{body}");
-    let proposal = harness.hub.pending_proposal(CHANNEL).unwrap();
+    let proposal = harness.hub.pending_proposal(None, CHANNEL).unwrap();
     assert_eq!(mention_ids(&proposal), [("user-ada", "Ada Example")]);
     let reported = json_of(&body)["not_mentioned"].to_string();
     assert!(
@@ -3140,7 +3305,7 @@ async fn mentions_in_links_code_and_after_words_are_skipped_and_reported() {
     )
     .await;
     assert!(!is_error, "{body}");
-    let proposal = harness.hub.pending_proposal(ALLOWED_CHAT).unwrap();
+    let proposal = harness.hub.pending_proposal(None, ALLOWED_CHAT).unwrap();
     assert_eq!(mention_ids(&proposal), [("user-ada", "Ada Example")]);
     let reported = json_of(&body)["not_mentioned"].to_string();
     assert!(
@@ -3180,7 +3345,7 @@ async fn adding_a_reaction_the_user_already_made_is_refused() {
     .await;
     assert!(is_error);
     assert!(text.contains("already reacted"), "{text}");
-    assert!(harness.hub.pending_reactions(ALLOWED_CHAT).is_empty());
+    assert!(harness.hub.pending_reactions(None, ALLOWED_CHAT).is_empty());
 }
 
 #[tokio::test]
@@ -3294,7 +3459,7 @@ async fn an_agent_edits_or_deletes_only_the_users_own_messages() {
     .await;
     assert!(!is_error, "{body}");
     assert_eq!(json_of(&body)["state"], "pending");
-    let pending = harness.hub.pending_reactions(ALLOWED_CHAT);
+    let pending = harness.hub.pending_reactions(None, ALLOWED_CHAT);
     let [edit] = pending.as_slice() else {
         panic!("one pending change: {pending:?}")
     };
@@ -3312,7 +3477,7 @@ async fn an_agent_edits_or_deletes_only_the_users_own_messages() {
     .await;
     assert!(!is_error, "{body}");
     let delete_id = json_of(&body)["proposal_id"].as_str().unwrap().to_owned();
-    let pending = harness.hub.pending_reactions(ALLOWED_CHAT);
+    let pending = harness.hub.pending_reactions(None, ALLOWED_CHAT);
     assert_eq!(pending.len(), 1, "the delete replaces the edit");
     assert_eq!(pending[0].action, MessageAction::Delete);
     assert!(
@@ -3356,9 +3521,228 @@ async fn an_agent_takes_back_only_a_reaction_the_user_has() {
     .await;
     assert!(!is_error, "{body}");
     assert_eq!(
-        harness.hub.pending_reactions(ALLOWED_CHAT)[0].action,
+        harness.hub.pending_reactions(None, ALLOWED_CHAT)[0].action,
         MessageAction::Unreact {
             emoji: "\u{1F44D}".to_owned()
         }
     );
+}
+
+fn shared_guest(write: bool) -> AgentPolicy {
+    AgentPolicy {
+        enabled: true,
+        chats: Access::All,
+        write,
+        ..AgentPolicy::default()
+    }
+}
+
+#[tokio::test]
+async fn a_guest_chat_is_reached_only_with_org_and_writes_stay_in_that_org() {
+    let harness = Harness::start_with_guest(Some(shared_guest(true)), true).await;
+    let client = harness.client().await;
+
+    let (_, body) = call(&client, "list_chats", json!({})).await;
+    let body = json_of(&body);
+    assert_eq!(body["org"]["id"], HOME_ORG);
+    assert!(!body.to_string().contains(GUEST_CHAT), "{body}");
+    let (is_error, body) = call(&client, "list_chats", json!({"org": "contoso GUEST"})).await;
+    assert!(!is_error, "{body}");
+    let body = json_of(&body);
+    assert_eq!(body["org"]["id"], GUEST_ORG);
+    assert_eq!(body["chats"][0]["id"], GUEST_CHAT);
+
+    let (is_error, text) = call(
+        &client,
+        "read_messages",
+        json!({"conversation_id": GUEST_CHAT}),
+    )
+    .await;
+    assert!(is_error);
+    assert!(
+        text.contains("not found in org Example Home or not allowed"),
+        "{text}"
+    );
+    assert!(
+        !text.contains(GUEST_ORG) && !text.contains(GUEST_ORG_NAME),
+        "{text}"
+    );
+    let (is_error, text) = call(
+        &client,
+        "read_messages",
+        json!({"conversation_id": ALLOWED_CHAT, "org": GUEST_ORG}),
+    )
+    .await;
+    assert!(
+        is_error && text.contains("not found in org Contoso Guest"),
+        "{text}"
+    );
+    let (is_error, body) = call(
+        &client,
+        "read_messages",
+        json!({"conversation_id": GUEST_CHAT, "org": GUEST_ORG}),
+    )
+    .await;
+    assert!(!is_error, "{body}");
+    assert_eq!(message_ids(&json_of(&body)), ["g1"]);
+
+    let (_, body) = call(
+        &client,
+        "search_messages",
+        json!({"query": "budget", "org": GUEST_ORG}),
+    )
+    .await;
+    let hits = json_of(&body)["hits"].clone();
+    assert_eq!(hits.as_array().unwrap().len(), 1, "{hits}");
+    assert_eq!(hits[0]["conversation_id"], GUEST_CHAT);
+    let (_, body) = call(
+        &client,
+        "recent_messages",
+        json!({"since": "2026-10-01T00:00:00Z", "org": GUEST_ORG}),
+    )
+    .await;
+    let body = json_of(&body);
+    assert_eq!(body["org"]["name"], GUEST_ORG_NAME);
+    assert_eq!(message_ids(&body), ["g1"]);
+
+    let cursor = event_cursor(&client).await;
+    let (is_error, body) = call(
+        &client,
+        "write_message",
+        json!({"conversation_id": GUEST_CHAT, "text": "On it", "org": GUEST_ORG}),
+    )
+    .await;
+    assert!(!is_error, "{body}");
+    let proposal = harness
+        .hub
+        .pending_proposal(Some(GUEST_ORG), GUEST_CHAT)
+        .unwrap();
+    assert_eq!(proposal.org.as_deref(), Some(GUEST_ORG));
+    let (is_error, body) = call(
+        &client,
+        "add_reaction",
+        json!({"conversation_id": GUEST_CHAT, "message_id": "g1", "emoji": "\u{1F44D}", "org": GUEST_ORG}),
+    )
+    .await;
+    assert!(!is_error, "{body}");
+    assert_eq!(
+        harness.hub.pending_reactions(Some(GUEST_ORG), GUEST_CHAT)[0]
+            .org
+            .as_deref(),
+        Some(GUEST_ORG)
+    );
+    let (error, text) = call(
+        &client,
+        "write_message",
+        json!({
+            "conversation_id": GUEST_CHAT,
+            "org": GUEST_ORG,
+            "files": [{"name": "notes.md", "data_base64": STANDARD.encode("x")}],
+        }),
+    )
+    .await;
+    assert!(error);
+    assert!(text.contains("only be sent in the home org"), "{text}");
+    let (is_error, _) = call(
+        &client,
+        "write_message",
+        json!({"conversation_id": GUEST_CHAT, "text": "Wrong org"}),
+    )
+    .await;
+    assert!(is_error);
+
+    harness.hub.message_arrived(
+        Some(GUEST_ORG),
+        GUEST_CHAT,
+        "g2",
+        false,
+        Utc::now(),
+        Some("Gus Guest".to_owned()),
+        "news",
+    );
+    harness.hub.resolve(&proposal.id, Outcome::Sent);
+    let events = next_events(&client, cursor).await;
+    let events = events["events"].as_array().unwrap().clone();
+    assert!(!events.is_empty());
+    for event in &events {
+        assert_eq!(event["org"], GUEST_ORG, "{event}");
+    }
+}
+
+#[tokio::test]
+async fn an_org_nobody_shared_looks_like_an_unknown_org() {
+    let harness = Harness::start_with_guest(None, true).await;
+    let client = harness.client().await;
+    let (is_error, unshared) = call(&client, "list_chats", json!({"org": GUEST_ORG})).await;
+    assert!(is_error);
+    let (_, unknown) = call(&client, "list_chats", json!({"org": "no such org"})).await;
+    assert_eq!(unshared, unknown);
+    let (is_error, text) = call(
+        &client,
+        "read_messages",
+        json!({"conversation_id": GUEST_CHAT, "org": GUEST_ORG_NAME}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(text, unknown);
+
+    let (_, body) = call(&client, "list_orgs", json!({})).await;
+    let orgs = json_of(&body)["orgs"].clone();
+    assert_eq!(orgs.as_array().unwrap().len(), 1, "{orgs}");
+    assert_eq!(orgs[0]["home"], true);
+
+    let cursor = event_cursor(&client).await;
+    harness.hub.message_arrived(
+        Some(GUEST_ORG),
+        GUEST_CHAT,
+        "g2",
+        false,
+        Utc::now(),
+        None,
+        "x",
+    );
+    harness
+        .hub
+        .message_arrived(None, ALLOWED_CHAT, "m9", false, Utc::now(), None, "y");
+    let events = next_events(&client, cursor).await;
+    let events = events["events"].as_array().unwrap().clone();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["conversation_id"], ALLOWED_CHAT);
+    assert!(events[0].get("org").is_none());
+}
+
+#[tokio::test]
+async fn a_name_two_shared_orgs_carry_needs_the_id() {
+    let harness = Harness::start_with_guest(Some(shared_guest(true)), true).await;
+    let client = harness.client().await;
+    let (is_error, body) = call(&client, "list_chats", json!({"org": GUEST_ORG_NAME})).await;
+    assert!(!is_error, "an unshared twin does not count: {body}");
+
+    let mut policy = harness.hub.saved_policy();
+    policy.orgs.insert(TWIN_ORG.to_owned(), shared_guest(true));
+    harness.hub.set_policy(policy);
+    let (is_error, text) = call(&client, "list_chats", json!({"org": GUEST_ORG_NAME})).await;
+    assert!(is_error && text.contains("ambiguous"), "{text}");
+    let (is_error, body) = call(&client, "list_chats", json!({"org": GUEST_ORG})).await;
+    assert!(!is_error, "{body}");
+}
+
+#[tokio::test]
+async fn list_orgs_shows_what_each_org_allows_and_whether_it_is_open() {
+    let harness = Harness::start_with_guest(Some(shared_guest(false)), false).await;
+    let client = harness.client().await;
+    let (_, body) = call(&client, "list_orgs", json!({})).await;
+    let orgs = json_of(&body)["orgs"].clone();
+    assert_eq!(orgs[0]["id"], HOME_ORG);
+    assert_eq!(orgs[0]["home"], true);
+    assert_eq!(orgs[0]["allows"]["chats"], "selected");
+    assert_eq!(orgs[1]["id"], GUEST_ORG);
+    assert_eq!(orgs[1]["name"], GUEST_ORG_NAME);
+    assert_eq!(orgs[1]["loaded"], false);
+    assert_eq!(orgs[1]["allows"]["chats"], "all");
+    assert_eq!(orgs[1]["allows"]["write"], false);
+    assert_eq!(orgs[1]["allows"]["review"], true);
+
+    let (is_error, text) = call(&client, "list_chats", json!({"org": GUEST_ORG})).await;
+    assert!(is_error && text.contains("open it there once"), "{text}");
 }

@@ -917,6 +917,7 @@ impl ConversationView {
             self.rebuild(false, cx);
             if let Some(proposal_id) = &proposal_id {
                 crate::agent_api::resolve_reaction_proposal(
+                    self.agent_org(cx).as_deref(),
                     &conversation_id,
                     &edit.message_id,
                     proposal_id,
@@ -978,6 +979,7 @@ impl ConversationView {
             }
         });
         let window_handle = window.window_handle();
+        let agent_org = self.agent_org(cx);
         cx.spawn(async move |this, cx| {
             let failed = !matches!(receiver.await, Ok(Ok(())));
             if failed
@@ -996,6 +998,7 @@ impl ConversationView {
                         return;
                     }
                     crate::agent_api::resolve_reaction_proposal(
+                        agent_org.as_deref(),
                         &edited_conversation,
                         &message_id,
                         proposal_id,
