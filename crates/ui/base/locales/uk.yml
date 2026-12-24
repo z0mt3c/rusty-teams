@@ -2395,7 +2395,6 @@ state:
     new_message: "Нове повідомлення"
     image: "Зображення"
     file: "Файл"
-    direct: "Особистий"
     group_people: "Група, учасників: %{count}"
   scheduled:
     row_time: "Заплановано %{when}"

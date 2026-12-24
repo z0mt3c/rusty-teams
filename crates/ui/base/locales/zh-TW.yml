@@ -2395,7 +2395,6 @@ state:
     new_message: "新訊息"
     image: "圖片"
     file: "檔案"
-    direct: "私人訊息"
     group_people: "群組（%{count} 人）"
   scheduled:
     row_time: "已排程 %{when}"

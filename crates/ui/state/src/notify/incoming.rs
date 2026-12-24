@@ -431,10 +431,9 @@ pub fn preview_of(record: &MessageRecord) -> Preview {
     if !teams_core::images(record).is_empty() {
         return Preview::Image;
     }
-    let file_name = teams_core::attachments(record)
-        .into_iter()
-        .find_map(|attachment| attachment.name);
-    Preview::Text(file_name.unwrap_or_else(|| app_base::ui_locale::tr("state.notify.file")))
+    // The chat list's labels: "Sent a file", "Sent a card" or its text, "Forwarded a message", ...
+    let label = teams_core::message_preview(&record.body_html, &teams_core::attachments(record));
+    Preview::Text(label.unwrap_or_else(|| app_base::ui_locale::tr("state.notify.file")))
 }
 
 #[cfg(test)]
@@ -1127,6 +1126,27 @@ mod tests {
         assert_eq!(
             found.preview,
             Preview::Text(app_base::ui_locale::tr("state.notify.file"))
+        );
+    }
+
+    #[test]
+    fn attachment_only_messages_use_the_chat_list_labels() {
+        let with = |attachments: &str| {
+            let mut message = record("direct", "u1", Utc::now(), "");
+            message.attachments_json = attachments.into();
+            preview_of(&message)
+        };
+        assert_eq!(
+            with(r#"[{"content_type":"reference","name":""}]"#),
+            Preview::Text(teams_core::FILE_PREVIEW.into())
+        );
+        assert_eq!(
+            with(r#"[{"content_type":"application/vnd.microsoft.card.adaptive"}]"#),
+            Preview::Text(teams_core::CARD_PREVIEW.into())
+        );
+        assert_eq!(
+            with(r#"[{"content_type":"forwardedMessageReference"}]"#),
+            Preview::Text(teams_core::FORWARD_PREVIEW.into())
         );
     }
 

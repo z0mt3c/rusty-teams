@@ -28,7 +28,7 @@ const PREVIEW_CHARS: usize = 200;
 /// Chats only, like the default Teams settings for other orgs; channel posts and system threads stay quiet.
 const CHANNEL_SUFFIX: &str = "@thread.tacv2";
 const SYSTEM_PREFIX: &str = "48:";
-const MESSAGE_TYPES: [&str; 2] = ["RichText/Html", "Text"];
+const TEXT_TYPES: [&str; 2] = ["RichText/Html", "Text"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrgMessage {
@@ -379,7 +379,8 @@ fn org_message(
     conversation: Option<&Value>,
 ) -> Option<OrgMessage> {
     let message_type = message["messagetype"].as_str()?;
-    if !MESSAGE_TYPES.contains(&message_type) {
+    let user_message = message_type == "Text" || message_type.starts_with("RichText");
+    if !user_message || chatsvc::graph_events::is_event(message_type) {
         return None;
     }
     let from = message["from"]
@@ -393,11 +394,17 @@ fn org_message(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let text = store::plain_text(message["content"].as_str().unwrap_or_default());
-    let preview: String = text.trim().chars().take(PREVIEW_CHARS).collect();
-    if preview.is_empty() {
-        return None;
-    }
+    // Media types carry URIObject markup whose plain text is not what Teams shows.
+    let text = if TEXT_TYPES.contains(&message_type) {
+        store::plain_text(message["content"].as_str().unwrap_or_default())
+    } else {
+        String::new()
+    };
+    let text = match text.trim() {
+        "" => attachment_preview(conversation_id, message)?,
+        text => text.to_owned(),
+    };
+    let preview: String = text.chars().take(PREVIEW_CHARS).collect();
     let properties = conversation.map(|conversation| &conversation["threadProperties"]);
     let topic = properties
         .and_then(|properties| properties["topic"].as_str())
@@ -416,6 +423,14 @@ fn org_message(
         preview,
         direct,
     })
+}
+
+/// Images, files, cards and forwards: the chat list's label, from the message as the home org maps it.
+fn attachment_preview(conversation_id: &str, message: &Value) -> Option<String> {
+    let graph = teams_core::native::graph_message(conversation_id, message)?;
+    let record =
+        teams_core::message_record(conversation_id, &graph).filter(|record| !record.deleted)?;
+    teams_core::message_preview(&record.body_html, &teams_core::attachments(&record))
 }
 
 #[cfg(test)]
@@ -515,6 +530,49 @@ mod tests {
         assert_eq!(parsed.sender_name, "Ann Example");
         assert!(parsed.preview.starts_with("Hello"));
         assert!(!parsed.direct);
+    }
+
+    fn media(kind: &str, content: &str, properties: Value) -> Value {
+        let mut message = message("ann-2", kind, content);
+        message["id"] = json!("1794474789022");
+        message["originalarrivaltime"] = json!("2026-11-12T09:13:09.021Z");
+        message["properties"] = properties;
+        message
+    }
+
+    #[test]
+    fn messages_without_text_toast_with_the_chat_list_label() {
+        let preview = |message: &Value| {
+            org_message(&org(), &own_ids(), "19:a@thread.v2", "1", message, None)
+                .map(|parsed| parsed.preview)
+        };
+        let card = media(
+            "RichText/Media_Card",
+            "",
+            json!({"cards": [{"cardClientId": "c1", "content": {"type": "AdaptiveCard", "body": [{"type": "TextBlock", "text": "Build passed"}]}}]}),
+        );
+        assert_eq!(preview(&card).as_deref(), Some("Build passed"));
+        let image = media(
+            "RichText/Html",
+            r#"<p><img itemtype="http://schema.skype.com/AMSImage" src="https://example.com/a.png"></p>"#,
+            json!({}),
+        );
+        assert_eq!(preview(&image).as_deref(), Some(teams_core::IMAGE_PREVIEW));
+        let file = media(
+            "RichText/Html",
+            "",
+            json!({"files": [{"itemid": "f1", "fileName": "plan.pdf", "objectUrl": "https://example.com/plan.pdf"}]}),
+        );
+        assert_eq!(preview(&file).as_deref(), Some(teams_core::FILE_PREVIEW));
+        let deleted = media(
+            "RichText/Html",
+            "",
+            json!({"deletetime": "1794474790000", "files": [{"itemid": "f1", "fileName": "plan.pdf", "objectUrl": "https://example.com/plan.pdf"}]}),
+        );
+        assert_eq!(preview(&deleted), None);
+        let recording = media("RichText/Media_CallRecording", "<URIObject/>", json!({}));
+        assert_eq!(preview(&recording), None);
+        assert_eq!(preview(&media("RichText/Html", "", json!({}))), None);
     }
 
     #[test]

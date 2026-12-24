@@ -2395,7 +2395,6 @@ state:
     new_message: "Nová správa"
     image: "Obrázok"
     file: "Súbor"
-    direct: "Priama správa"
     group_people: "Skupina, %{count} ľudí"
   scheduled:
     row_time: "Naplánované na %{when}"

@@ -2395,7 +2395,6 @@ state:
     new_message: "Neue Nachricht"
     image: "Bild"
     file: "Datei"
-    direct: "Direkt"
     group_people: "Gruppe, %{count} Personen"
   scheduled:
     row_time: "Geplant %{when}"

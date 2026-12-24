@@ -381,16 +381,18 @@ impl ToastView {
                     )
                     .child(div().flex_none().child(self.side_slot(model, hovered))),
             )
-            .child(
-                h_flex()
-                    .gap(px(4.))
-                    .items_center()
-                    .h(px(16.))
-                    .text_size(px(12.))
-                    .text_color(theme::text_muted())
-                    .children(subtitle_icon.map(|name| symbol(name, 14., theme::text_muted())))
-                    .child(div().truncate().child(text.subtitle.clone())),
-            )
+            .when(!text.subtitle.is_empty(), |body| {
+                body.child(
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .h(px(16.))
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .children(subtitle_icon.map(|name| symbol(name, 14., theme::text_muted())))
+                        .child(div().truncate().child(text.subtitle.clone())),
+                )
+            })
             .child(preview)
     }
 
@@ -562,8 +564,9 @@ impl Render for ToastView {
                 center.settings().account.show_preview,
             )
         };
+        // Transparent: the window can outlive its toast until the next sync closes it.
         let Some(model) = model else {
-            return div().size_full().bg(theme::popup()).into_any_element();
+            return div().size_full().into_any_element();
         };
         let text = describe(&model, preview_on);
         let narration = model

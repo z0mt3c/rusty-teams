@@ -2395,7 +2395,6 @@ state:
     new_message: "新消息"
     image: "图片"
     file: "文件"
-    direct: "一对一聊天"
     group_people: "群聊，%{count} 人"
   scheduled:
     row_time: "定于 %{when} 发送"

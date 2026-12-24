@@ -15,7 +15,7 @@ Windows already uses `tray-icon`; macOS can share that crate instead of inventin
 
 - On macOS, the tray is `tray-icon` (same implementation as Windows).
 - Close to tray on macOS follows the Linux path: the main window closes for real; the tray (or a second start) opens a fresh one.
-- Message toasts stay on the existing GPUI / Windows card path for now. macOS Notification Center is a follow-up once the shared desktop-notification policy from the Linux toast work lands.
+- Message toasts stay on the existing GPUI / Windows card path for now. The cards move and resize through `NSWindow` (`notify/platform/macos_window.rs`); the call windows still get no native handle on macOS. macOS Notification Center is a follow-up once the shared desktop-notification policy from the Linux toast work lands.
 
 ## Consequences
 
