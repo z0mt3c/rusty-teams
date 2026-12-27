@@ -2696,7 +2696,6 @@ state:
     new_message: "Tin nhắn mới"
     image: "Hình ảnh"
     file: "Tệp"
-    direct: "Trò chuyện riêng"
     group_people: "Nhóm, %{count} người"
   scheduled:
     row_time: "Đã lên lịch %{when}"
