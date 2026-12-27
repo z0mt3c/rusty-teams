@@ -35,7 +35,7 @@ use crate::meetings::{
     meeting_draft,
 };
 use crate::new_chat::{DraftNewChatParams, check_draft};
-use crate::policy::{AgentPolicy, ConversationKind};
+use crate::policy::{Access, AgentPolicy, ConversationKind};
 use crate::source::{
     FileInfo, ForwardedInfo, ImageInfo, LinkInfo, Meeting, MentionInfo, QuoteInfo, ReactionInfo,
     ReadReceiptInfo, TeamsSource,
@@ -43,6 +43,8 @@ use crate::source::{
 use store::SavedRecording;
 
 const REVIEW_NEXT: &str = "The user reviews this now. Before you end your turn, call wait_for_event until the result for this proposal_id arrives; revision_requested carries feedback: write it again with that feedback. If you stop earlier, the result comes with your next call as your_outcomes.";
+const GUEST_ORG_NO_FILES: &str =
+    "files can only be sent in the home org; in a guest org send text and images";
 const WAIT_FOR_EVENT: &str = "wait_for_event";
 const SCHEDULE_WAKEUP: &str = "schedule_wakeup";
 const FOLLOW_UP: &str = "follow_up";
@@ -53,6 +55,14 @@ pub(crate) const NOT_LOADED: &str =
     "this conversation could not be loaded: check conversation_id, or try again later";
 pub(crate) const WRITE_DISABLED: &str =
     "writing is turned off (enable it in rusty-teams Settings > MCP and CLI)";
+/// Also true for the variant of [`NOT_ALLOWED`] that names the org.
+pub(crate) fn is_not_allowed(message: &str) -> bool {
+    message.starts_with("conversation not found")
+}
+/// The same answer for an unknown org and one the user did not share, so neither leaks.
+const ORG_AMBIGUOUS: &str = "org name is ambiguous, use its id (list_orgs shows the ids)";
+const ORG_NOT_FOUND: &str = "org not found or not shared with agents (share it in rusty-teams Settings > MCP and CLI, list_orgs shows the shared orgs)";
+const GUEST_ORG_NO_CALENDAR: &str = "a guest org has no calendar in rusty-teams, use the home org";
 const MIN_FREE_WRITING_MINUTES: u32 = 5;
 /// How long draft_new_chat waits for the app to show the draft.
 const NEW_CHAT_ANSWER: Duration = Duration::from_secs(10);
@@ -123,12 +133,16 @@ pub struct ListChatsParams {
     pub limit: Option<usize>,
     /// The session_id from your task prompt, so free_until also counts a window granted to your session.
     pub session_id: Option<String>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListChannelsParams {
     /// The session_id from your task prompt, so free_until also counts a window granted to your session.
     pub session_id: Option<String>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -149,6 +163,8 @@ pub struct ReadMessagesParams {
     pub before_message_id: Option<String>,
     /// Return only this channel thread: the root message and its replies. Use the thread_root_id of a message.
     pub thread_root_id: Option<String>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -171,6 +187,8 @@ pub struct RecentMessagesParams {
     pub kinds: Option<Vec<RecentKind>>,
     /// Cursor from the previous call's next_cursor, to page to older messages. Later pages keep the same since; unread_only is best-effort on later pages.
     pub cursor: Option<String>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -183,6 +201,8 @@ pub struct GetImageParams {
     pub image_id: String,
     /// Longest edge in pixels the image is scaled down to. Default 1568, min 64, max 4096.
     pub max_edge: Option<u32>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -193,6 +213,8 @@ pub struct GetFileParams {
     pub message_id: String,
     /// file_id from the files of that message in read_messages.
     pub file_id: String,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -201,6 +223,8 @@ pub struct SearchMessagesParams {
     pub query: String,
     /// Maximum number of hits, newest first. Default 20, max 100.
     pub limit: Option<usize>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -233,6 +257,8 @@ pub struct WriteMessageParams {
     pub files: Option<Vec<FileParams>>,
     /// Ask to keep writing in this conversation without review for a while, for example to follow a discussion. The review card offers the user a time window; proposal_resolved and free_writing_changed tell you whether and until when it was granted.
     pub ask_free_writing: Option<FreeWritingAskParams>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -282,6 +308,8 @@ pub struct AddReactionParams {
     pub emoji: String,
     /// Your session id, so the user can tell messages of different sessions apart.
     pub session_id: Option<String>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -294,6 +322,8 @@ pub struct RemoveReactionParams {
     pub emoji: String,
     /// Your session id, so the user can tell messages of different sessions apart.
     pub session_id: Option<String>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -308,6 +338,8 @@ pub struct EditMessageParams {
     pub mentions: Option<Vec<MentionParams>>,
     /// Your session id, so the user can tell messages of different sessions apart.
     pub session_id: Option<String>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -318,11 +350,59 @@ pub struct DeleteMessageParams {
     pub message_id: String,
     /// Your session id, so the user can tell messages of different sessions apart.
     pub session_id: Option<String>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
+}
+
+/// Whether the agent may read this conversation and the app has no messages of it.
+fn must_load_messages(org: &OrgScope, conversation_id: &str) -> Result<bool, String> {
+    let kind = match conversation_kind(&org.store, conversation_id)? {
+        Some(kind) => kind,
+        None if is_one_on_one_chat_id(conversation_id) => ConversationKind::Chat,
+        None => return Ok(false),
+    };
+    if !org.policy.can_read(kind, conversation_id) {
+        return Ok(false);
+    }
+    let newest = (org.store.messages(conversation_id, None, 1)).map_err(failure)?;
+    Ok(newest.is_empty())
 }
 
 struct MessageTarget {
-    store: Arc<Store>,
+    org: OrgScope,
     message: MessageRecord,
+}
+
+/// The org a tool call acts in, resolved from its `org` argument.
+struct OrgScope {
+    /// `None` for the home org.
+    id: Option<String>,
+    /// Tenant id shown to agents; empty while the home org's is not known yet.
+    tenant_id: String,
+    name: String,
+    policy: AgentPolicy,
+    store: Arc<Store>,
+}
+
+impl OrgScope {
+    fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    fn view(&self) -> serde_json::Value {
+        json!({ "id": self.tenant_id, "name": self.name })
+    }
+
+    /// Never says whether the conversation exists in another org.
+    fn not_allowed(&self) -> String {
+        match self.name.as_str() {
+            "" => "conversation not found or not allowed (allow it in rusty-teams Settings > MCP and CLI)"
+                .to_owned(),
+            name => format!(
+                "conversation not found in org {name} or not allowed (allow it in rusty-teams Settings > MCP and CLI)"
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -365,6 +445,8 @@ pub struct ListMeetingsParams {
     pub start: Option<DateTime<Utc>>,
     /// End of the window, ISO 8601 with offset. Default: 7 days after start, max 62 days.
     pub end: Option<DateTime<Utc>>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -373,6 +455,8 @@ pub struct GetTranscriptParams {
     pub meeting_chat_id: String,
     /// One recording of that chat, as returned by list_meetings (recording_id). Without it: the newest recording.
     pub recording_id: Option<String>,
+    /// Org to act in: an id or name from list_orgs. Default: the user's home org.
+    pub org: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -427,11 +511,12 @@ pub(crate) fn timestamp(time: DateTime<Utc>) -> String {
 
 pub(crate) fn message_view(
     source: &dyn TeamsSource,
+    org: Option<&str>,
     my_user_id: Option<&str>,
     message: MessageRecord,
     kind: ConversationKind,
 ) -> MessageView {
-    let extras = source.message_extras(&message, my_user_id);
+    let extras = source.message_extras(org, &message, my_user_id);
     let thread_root_id = (kind == ConversationKind::Channel).then(|| {
         message
             .reply_to_id
@@ -512,6 +597,40 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
+        description = "List the orgs (tenants) of the user's Teams account that agents may use: the home org, which every tool uses unless you pass org, and the guest orgs the user shared in rusty-teams Settings > MCP. Returns id, name, home, loaded (rusty-teams loads a shared guest org at start; one that needs the user to sign in is only there once the user opened it) and allows: what agents may do in that org. Pass id or name as org to another tool to act in that org."
+    )]
+    async fn list_orgs(&self) -> Result<String, String> {
+        let policy = self.hub.policy();
+        let orgs: Vec<_> = self
+            .source
+            .orgs()
+            .into_iter()
+            .filter_map(|org| {
+                let allowed = policy.for_org((!org.home).then_some(org.id.as_str()));
+                (org.home || allowed.enabled).then(|| {
+                    json!({
+                        "id": org.id,
+                        "name": org.name,
+                        "home": org.home,
+                        "loaded": org.loaded,
+                        "allows": {
+                            "chats": access_name(&allowed.chats),
+                            "channels": access_name(&allowed.channels),
+                            "write": allowed.write,
+                            "review": allowed.review,
+                            "calendar": allowed.calendar,
+                            "transcripts": allowed.transcripts,
+                            "meetings": allowed.meetings,
+                        },
+                    })
+                })
+            })
+            .collect();
+        Ok(render(json!({ "orgs": orgs })))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
         description = "List the Teams chats (1:1, group and meeting chats) the user allowed for agents, newest activity first. Returns id, title, kind, last_message_at, unread, free_until (until when you may write there without review, else null). Use the id with read_messages and write_message."
     )]
     async fn list_chats(
@@ -519,13 +638,12 @@ impl TeamsTools {
         Parameters(params): Parameters<ListChatsParams>,
     ) -> Result<String, String> {
         self.writer(params.session_id.as_deref());
-        let policy = self.hub.policy();
-        let store = self.store()?;
+        let org = self.org(params.org.as_deref())?;
         let limit = params
             .limit
             .unwrap_or(DEFAULT_LIST_LIMIT)
             .clamp(1, MAX_LIST_LIMIT);
-        let chats: Vec<_> = allowed_chats(&store, &policy)?
+        let chats: Vec<_> = allowed_chats(&org.store, &org.policy)?
             .into_iter()
             .take(limit)
             .map(|chat| {
@@ -535,11 +653,11 @@ impl TeamsTools {
                     "kind": chat.kind,
                     "last_message_at": chat.last_message_at.map(timestamp),
                     "unread": chat.unread,
-                    "free_until": self.free_until(&chat.id),
+                    "free_until": self.free_until(org.id(), &chat.id),
                 })
             })
             .collect();
-        Ok(render(json!({ "chats": chats })))
+        Ok(render(json!({ "org": org.view(), "chats": chats })))
     }
 
     #[tool(
@@ -551,24 +669,23 @@ impl TeamsTools {
         Parameters(params): Parameters<ListChannelsParams>,
     ) -> Result<String, String> {
         self.writer(params.session_id.as_deref());
-        let policy = self.hub.policy();
-        let store = self.store()?;
+        let org = self.org(params.org.as_deref())?;
         let mut channels = Vec::new();
-        for team in store.sidebar().map_err(failure)?.teams {
+        for team in org.store.sidebar().map_err(failure)?.teams {
             for channel in team.channels {
-                if policy.can_read(ConversationKind::Channel, &channel.id) {
+                if org.policy.can_read(ConversationKind::Channel, &channel.id) {
                     channels.push(json!({
                         "id": channel.id,
                         "team": team.team.name,
                         "channel": channel.name,
                         "last_message_at": channel.last_message_at.map(timestamp),
                         "unread": channel.unread,
-                        "free_until": self.free_until(&channel.id),
+                        "free_until": self.free_until(org.id(), &channel.id),
                     }));
                 }
             }
         }
-        Ok(render(json!({ "channels": channels })))
+        Ok(render(json!({ "org": org.view(), "channels": channels })))
     }
 
     #[tool(
@@ -590,7 +707,7 @@ impl TeamsTools {
         for id in &people {
             ensure_short(&[("user_id", id)])?;
         }
-        let store = self.store()?;
+        let store = self.source.store(None).map_err(failure)?;
         let check_members = || {
             let chat = store
                 .chat(&conversation_id)
@@ -640,23 +757,30 @@ impl TeamsTools {
                 "thread_root_id",
                 params.thread_root_id.as_deref().unwrap_or_default(),
             ),
+            ("org", params.org.as_deref().unwrap_or_default()),
         ])?;
-        let store = self.store()?;
         let deadline = tokio::time::Instant::now() + REFRESH_TIMEOUT;
-        if self.must_load_messages(&store, &params.conversation_id)? {
+        let org = self.org(params.org.as_deref())?;
+        if must_load_messages(&org, &params.conversation_id)? {
             let loaded = self
-                .load_newest_messages(&params.conversation_id, deadline)
+                .load_newest_messages(org.id(), &params.conversation_id, deadline)
                 .await;
             // A download that is still busy may have stored the messages already.
-            if self.must_load_messages(&store, &params.conversation_id)? {
+            if must_load_messages(&org, &params.conversation_id)? {
                 loaded?;
             }
-            if conversation_kind(&store, &params.conversation_id)?.is_none() {
+            if conversation_kind(&org.store, &params.conversation_id)?.is_none() {
                 return Err(NOT_LOADED.to_owned());
             }
         }
-        let kind = self.readable_kind(&store, &params.conversation_id)?;
-        let my_user_id = self.source.me_id();
+        // The user can take the permission back while messages load, so it is read again each time.
+        let readable = || {
+            let org = self.org(params.org.as_deref())?;
+            self.readable_kind(&org, &params.conversation_id)
+        };
+        let kind = readable()?;
+        let store = org.store.clone();
+        let my_user_id = self.source.me_id(org.id());
         let limit = params
             .limit
             .unwrap_or(DEFAULT_READ_LIMIT)
@@ -714,6 +838,7 @@ impl TeamsTools {
                 };
                 let reader = HistoryReader {
                     source: &self.source,
+                    org: org.id(),
                     store: &store,
                     loads: self.hub.older_loads(),
                     deadline,
@@ -721,11 +846,10 @@ impl TeamsTools {
                 reader.page(&request).await?
             }
         };
-        // The user can take the permission back while older messages load.
-        self.readable_kind(&store, &params.conversation_id)?;
+        readable()?;
         let include_receipt = kind != ConversationKind::Channel
             && params.before_message_id.is_none()
-            && self.source.receipts_shown();
+            && self.source.receipts_shown(org.id());
         let next_before_message_id = page.older_remain.then(|| {
             let oldest = page.messages.first();
             oldest.map_or(params.before_message_id, |message| {
@@ -760,30 +884,40 @@ impl TeamsTools {
             if !budget.is_zero() {
                 let _ = tokio::time::timeout(
                     budget,
-                    self.source.refresh_receipts(&params.conversation_id),
+                    self.source
+                        .refresh_receipts(org.id(), &params.conversation_id),
                 )
                 .await;
-                self.readable_kind(&store, &params.conversation_id)?;
+                readable()?;
                 if own_index.is_none() {
-                    own_index = last_own_index(self.source.me_id().as_deref());
+                    own_index = last_own_index(self.source.me_id(org.id()).as_deref());
                 }
             }
         }
         // The user can turn the setting off while the refresh runs.
-        let own_index = own_index.filter(|_| self.source.receipts_shown());
+        let own_index = own_index.filter(|_| self.source.receipts_shown(org.id()));
         let last_receipt = own_index.and_then(|index| {
             self.source
-                .read_receipt(&visible[index])
+                .read_receipt(org.id(), &visible[index])
                 .map(|receipt| (index, receipt))
         });
         let mut messages: Vec<_> = visible
             .into_iter()
-            .map(|message| message_view(self.source.as_ref(), my_user_id.as_deref(), message, kind))
+            .map(|message| {
+                message_view(
+                    self.source.as_ref(),
+                    org.id(),
+                    my_user_id.as_deref(),
+                    message,
+                    kind,
+                )
+            })
             .collect();
         if let Some((index, receipt)) = last_receipt {
             messages[index].read_receipt = Some(receipt);
         }
         Ok(render(json!({
+            "org": org.view(),
             "conversation_id": params.conversation_id,
             "messages": messages,
             "next_before_message_id": next_before_message_id,
@@ -799,9 +933,12 @@ impl TeamsTools {
         &self,
         Parameters(params): Parameters<RecentMessagesParams>,
     ) -> Result<String, String> {
-        ensure_short(&[("cursor", params.cursor.as_deref().unwrap_or_default())])?;
-        let policy = self.hub.policy();
-        let store = self.store()?;
+        ensure_short(&[
+            ("cursor", params.cursor.as_deref().unwrap_or_default()),
+            ("org", params.org.as_deref().unwrap_or_default()),
+        ])?;
+        let org = self.org(params.org.as_deref())?;
+        let (policy, store) = (&org.policy, org.store.clone());
         let limit = params
             .limit
             .unwrap_or(DEFAULT_LIST_LIMIT)
@@ -820,10 +957,10 @@ impl TeamsTools {
                 .as_ref()
                 .is_none_or(|kinds| kinds.contains(&kind))
         };
-        let my_user_id = self.source.me_id();
+        let my_user_id = self.source.me_id(org.id());
 
         let mut candidates: Vec<RecentCandidate> = Vec::new();
-        for chat in allowed_chats(&store, &policy)? {
+        for chat in allowed_chats(&store, policy)? {
             let kind = chat_kind(&chat);
             let recent_kind = match kind {
                 ConversationKind::Meeting => RecentKind::Meeting,
@@ -864,7 +1001,8 @@ impl TeamsTools {
         }
 
         if before.is_none() {
-            self.refresh_stale(&store, &candidates, since).await;
+            self.refresh_stale(org.id(), &store, &candidates, since)
+                .await;
         }
 
         let scopes: Vec<RecentScope> = candidates
@@ -907,6 +1045,7 @@ impl TeamsTools {
                     conversation: Some(candidate.title.clone()),
                     message: message_view(
                         self.source.as_ref(),
+                        org.id(),
                         my_user_id.as_deref(),
                         message,
                         candidate.kind,
@@ -915,6 +1054,7 @@ impl TeamsTools {
             })
             .collect();
         Ok(render(json!({
+            "org": org.view(),
             "messages": messages,
             "next_cursor": next_cursor,
         })))
@@ -932,11 +1072,13 @@ impl TeamsTools {
             ("conversation_id", &params.conversation_id),
             ("message_id", &params.message_id),
             ("image_id", &params.image_id),
+            ("org", params.org.as_deref().unwrap_or_default()),
         ])?;
-        let message = self.readable_message(&params.conversation_id, &params.message_id)?;
+        let org = self.org(params.org.as_deref())?;
+        let message = self.readable_message(&org, &params.conversation_id, &params.message_id)?;
         let known = self
             .source
-            .message_extras(&message, None)
+            .message_extras(org.id(), &message, None)
             .images
             .iter()
             .any(|image| image.image_id == params.image_id);
@@ -952,7 +1094,7 @@ impl TeamsTools {
             .clamp(MIN_IMAGE_EDGE, MAX_IMAGE_EDGE);
         let image = self
             .source
-            .image(&message, &params.image_id, max_edge)
+            .image(org.id(), &message, &params.image_id, max_edge)
             .await
             .map_err(failure)?;
         let description = json!({
@@ -980,11 +1122,17 @@ impl TeamsTools {
             ("conversation_id", &params.conversation_id),
             ("message_id", &params.message_id),
             ("file_id", &params.file_id),
+            ("org", params.org.as_deref().unwrap_or_default()),
         ])?;
-        let (message, file) = self.attached_file(&params)?;
+        let (org, message, file) = self.attached_file(&params)?;
         let saved = self
             .source
-            .file(&message, &params.file_id, DEFAULT_IMAGE_EDGE)
+            .file(
+                org.as_deref(),
+                &message,
+                &params.file_id,
+                DEFAULT_IMAGE_EDGE,
+            )
             .await
             .map_err(failure)?;
         // The user may have taken the permission back, or the sender the file, meanwhile.
@@ -1024,10 +1172,13 @@ impl TeamsTools {
         &self,
         Parameters(params): Parameters<SearchMessagesParams>,
     ) -> Result<String, String> {
-        ensure_short(&[("query", &params.query)])?;
-        let policy = self.hub.policy();
-        let store = self.store()?;
-        let mut titles: HashMap<String, String> = allowed_chats(&store, &policy)?
+        ensure_short(&[
+            ("query", &params.query),
+            ("org", params.org.as_deref().unwrap_or_default()),
+        ])?;
+        let org = self.org(params.org.as_deref())?;
+        let (policy, store) = (&org.policy, &org.store);
+        let mut titles: HashMap<String, String> = allowed_chats(store, policy)?
             .into_iter()
             .map(|chat| {
                 let title = chat.display_title();
@@ -1061,7 +1212,7 @@ impl TeamsTools {
                 })
             })
             .collect();
-        Ok(render(json!({ "hits": hits })))
+        Ok(render(json!({ "org": org.view(), "hits": hits })))
     }
 
     #[tool(
@@ -1230,13 +1381,14 @@ impl TeamsTools {
         &self,
         Parameters(params): Parameters<FindAvailabilityParams>,
     ) -> Result<String, String> {
-        if !self.hub.policy().can_organize_meetings() {
+        let org = self.org(params.org.as_deref())?;
+        if !org.policy.can_organize_meetings() {
             return Err(MEETINGS_DISABLED.to_owned());
         }
         let (emails, start, end) = availability_request(&params)?;
         let people = self
             .source
-            .availability(emails, start, end)
+            .availability(org.id(), emails, start, end)
             .await
             .map_err(failure)?;
         Ok(render(json!({ "people": people })))
@@ -1279,7 +1431,7 @@ impl TeamsTools {
                 not_found.join(", ")
             ));
         }
-        if let Some(me) = self.source.me_id()
+        if let Some(me) = self.source.me_id(None)
             && people.iter().any(|person| person.user_id == me)
         {
             return Err("leave out the user's own address".to_owned());
@@ -1319,9 +1471,6 @@ impl TeamsTools {
         Parameters(params): Parameters<CreateMeetingParams>,
         client: Peer<RoleServer>,
     ) -> Result<String, String> {
-        if !self.hub.policy().can_organize_meetings() {
-            return Err(MEETINGS_DISABLED.to_owned());
-        }
         ensure_short(&[(
             "session_id",
             params.session_id.as_deref().unwrap_or_default(),
@@ -1347,8 +1496,8 @@ impl TeamsTools {
         params: ListMeetingsParams,
         shown: Range<usize>,
     ) -> Result<String, String> {
-        let policy = self.hub.policy();
-        if !policy.enabled || !policy.calendar {
+        let org = self.org(params.org.as_deref())?;
+        if !org.policy.enabled || !org.policy.calendar {
             return Err(CALENDAR_DISABLED.to_owned());
         }
         let start = params.start.unwrap_or_else(start_of_today);
@@ -1359,15 +1508,15 @@ impl TeamsTools {
         if end <= start {
             return Err("end must be after start".to_owned());
         }
-        let with_details = policy.calendar_details;
+        let with_details = org.policy.calendar_details;
         let meetings = if with_details {
-            self.source.calendar_page(start, end, shown).await
+            self.source.calendar_page(org.id(), start, end, shown).await
         } else {
-            self.source.calendar(start, end, false).await
+            self.source.calendar(org.id(), start, end, false).await
         };
         let mut meetings = meetings.map_err(failure)?;
         // The permission may have been revoked while the provider reads were running.
-        let current = self.hub.policy();
+        let current = self.hub.policy().for_org(org.id());
         if !current.enabled || !current.calendar {
             return Err(CALENDAR_DISABLED.to_owned());
         }
@@ -1394,7 +1543,7 @@ impl TeamsTools {
         // details, which cost a request per meeting.
         let Ok(mut around) = self
             .source
-            .calendar(start - reach, end + reach, false)
+            .calendar(org.id(), start - reach, end + reach, false)
             .await
         else {
             return Ok(render(json!({ "meetings": meetings })));
@@ -1417,13 +1566,16 @@ impl TeamsTools {
             .map_or(read_until, |needed| needed.max(read_until));
         if needed_from < read_from || needed_until > read_until {
             // Without the wider read, the meetings it was for stay unchecked.
-            if let Ok(wider) = self.source.calendar(needed_from, needed_until, false).await {
+            if let Ok(wider) = self
+                .source
+                .calendar(org.id(), needed_from, needed_until, false)
+                .await
+            {
                 around = wider;
                 read_from = needed_from;
                 read_until = needed_until;
             }
         }
-        let store = self.store()?;
         for meeting in &mut meetings {
             // The wider read leaves cancelled meetings out, so their recordings have no owner.
             if meeting.cancelled == Some(true) {
@@ -1436,10 +1588,10 @@ impl TeamsTools {
                 continue;
             }
             // A failed check leaves this meeting unchecked (null) and the others listed.
-            if !meeting_chat_readable(&store, &current, &chat_id).unwrap_or(false) {
+            if !meeting_chat_readable(&org.store, &current, &chat_id).unwrap_or(false) {
                 continue;
             }
-            let Ok(own) = owned_recordings(&store, meeting, &around) else {
+            let Ok(own) = owned_recordings(&org.store, meeting, &around) else {
                 continue;
             };
             meeting.has_transcript = Some(!own.is_empty());
@@ -1462,16 +1614,17 @@ impl TeamsTools {
                 "recording_id",
                 params.recording_id.as_deref().unwrap_or_default(),
             ),
+            ("org", params.org.as_deref().unwrap_or_default()),
         ])?;
-        let policy = self.hub.policy();
-        if !policy.enabled || !policy.transcripts {
+        let org = self.org(params.org.as_deref())?;
+        if !org.policy.enabled || !org.policy.transcripts {
             return Err(TRANSCRIPTS_DISABLED.to_owned());
         }
-        let store = self.store()?;
+        let store = org.store.clone();
         let chat_id = params.meeting_chat_id.as_str();
         // An allowed meeting chat counts before the app has cached it, as in list_meetings.
-        if !meeting_chat_readable(&store, &policy, chat_id)? {
-            return Err(NOT_ALLOWED.to_owned());
+        if !meeting_chat_readable(&store, &org.policy, chat_id)? {
+            return Err(org.not_allowed());
         }
         let chosen = match params.recording_id.as_deref() {
             Some(recording_id) => Some(
@@ -1486,11 +1639,15 @@ impl TeamsTools {
         let live_captions = if params.recording_id.is_some() {
             Vec::new()
         } else {
-            self.hub.live_captions(chat_id)
+            self.hub.live_captions(org.id(), chat_id)
         };
         let fetched = match chosen.clone() {
-            Some(recording) => self.source.recording_transcript(chat_id, recording).await,
-            None => self.source.transcript(chat_id).await,
+            Some(recording) => {
+                self.source
+                    .recording_transcript(org.id(), chat_id, recording)
+                    .await
+            }
+            None => self.source.transcript(org.id(), chat_id).await,
         };
         match fetched {
             Ok(transcript) => {
@@ -1535,28 +1692,80 @@ impl TeamsTools {
         params: CreateMeetingParams,
         agent: Option<String>,
     ) -> Result<String, String> {
-        if !self.hub.policy().can_organize_meetings() {
+        ensure_short(&[("org", params.org.as_deref().unwrap_or_default())])?;
+        let org = self.org(params.org.as_deref())?;
+        if !org.policy.can_organize_meetings() {
             return Err(MEETINGS_DISABLED.to_owned());
         }
+        // A reviewed meeting is created from the home org's calendar card.
+        if org.id.is_some() {
+            return Err(GUEST_ORG_NO_CALENDAR.to_owned());
+        }
         let draft = meeting_draft(&params, Utc::now())?;
-        if self.hub.policy().review {
+        if org.policy.review {
             let proposal = self.hub.propose_meeting(draft, agent, params.session_id)?;
             return Ok(render(
                 json!({ "state": "pending", "proposal_id": proposal.id }),
             ));
         }
-        let created = self.source.create_meeting(draft).await.map_err(failure)?;
+        let created = self
+            .source
+            .create_meeting(org.id(), draft)
+            .await
+            .map_err(failure)?;
         Ok(render(
             json!({ "state": "created", "join_url": created.join_url }),
         ))
     }
 
-    fn store(&self) -> Result<Arc<Store>, String> {
-        self.source.store().map_err(failure)
+    fn home(&self) -> Result<OrgScope, String> {
+        self.org(None)
+    }
+
+    /// The default org is always the home org; another org only once the user shared it.
+    fn org(&self, requested: Option<&str>) -> Result<OrgScope, String> {
+        let wanted = requested.map(str::trim).filter(|wanted| !wanted.is_empty());
+        let policy = self.hub.policy();
+        // An org nobody shared counts as absent, also when its name would make a match ambiguous.
+        let mut matches: Vec<_> = self
+            .source
+            .orgs()
+            .into_iter()
+            .filter(|org| org.home || policy.for_org(Some(&org.id)).enabled)
+            .filter(|org| match wanted {
+                None => org.home,
+                Some(wanted) => {
+                    (!org.id.is_empty() && org.id.eq_ignore_ascii_case(wanted))
+                        || org.name.to_lowercase() == wanted.to_lowercase()
+                }
+            })
+            .collect();
+        if matches.len() > 1 {
+            return Err(ORG_AMBIGUOUS.to_owned());
+        }
+        let info = matches.pop().ok_or_else(|| ORG_NOT_FOUND.to_owned())?;
+        let id = (!info.home).then(|| info.id.clone());
+        let policy = policy.for_org(id.as_deref());
+        // Only an org the user shared gets this far, so naming it leaks nothing.
+        if !info.loaded {
+            return Err(format!(
+                "org {} is not loaded in rusty-teams: the user has to open it there once, it may need a sign-in",
+                info.name
+            ));
+        }
+        let store = self.source.store(id.as_deref()).map_err(failure)?;
+        Ok(OrgScope {
+            id,
+            tenant_id: info.id,
+            name: info.name,
+            policy,
+            store,
+        })
     }
 
     async fn refresh_stale(
         &self,
+        org: Option<&str>,
         store: &Store,
         candidates: &[RecentCandidate],
         since: DateTime<Utc>,
@@ -1601,8 +1810,11 @@ impl TeamsTools {
             .map(|(last_message_at, conversation_id)| {
                 let source = self.source.clone();
                 let refreshed = self.refreshed.clone();
+                let org = org.map(str::to_owned);
                 tokio::spawn(async move {
-                    let _ = source.refresh_recent(vec![conversation_id.clone()]).await;
+                    let _ = source
+                        .refresh_recent(org.as_deref(), vec![conversation_id.clone()])
+                        .await;
                     lock(&refreshed).insert(conversation_id, (last_message_at, Instant::now()));
                 })
             })
@@ -1635,10 +1847,12 @@ impl TeamsTools {
                 "session_id",
                 params.session_id.as_deref().unwrap_or_default(),
             ),
+            ("org", params.org.as_deref().unwrap_or_default()),
         ])?;
-        let store = self.store()?;
-        let kind = self.readable_kind(&store, &params.conversation_id)?;
-        if !self.hub.policy().can_write(kind, &params.conversation_id) {
+        let org = self.org(params.org.as_deref())?;
+        let store = org.store.clone();
+        let kind = self.readable_kind(&org, &params.conversation_id)?;
+        if !org.policy.can_write(kind, &params.conversation_id) {
             return Err(WRITE_DISABLED.to_owned());
         }
         let subject = post_subject(
@@ -1675,6 +1889,10 @@ impl TeamsTools {
             }
         }
         let raw_files = params.files.unwrap_or_default();
+        // The outbox a draft with files is queued in belongs to the home org.
+        if org.id.is_some() && !raw_files.is_empty() {
+            return Err(GUEST_ORG_NO_FILES.to_owned());
+        }
         let has_images = params
             .images
             .as_ref()
@@ -1693,7 +1911,7 @@ impl TeamsTools {
             .acquire_owned()
             .await
             .map_err(failure)?;
-        let (hub, source, store) = (self.hub.clone(), self.source.clone(), store.clone());
+        let (hub, source, org_id) = (self.hub.clone(), self.source.clone(), org.id.clone());
         let (conversation_id, raw_mentions, raw_images) = (
             params.conversation_id,
             params.mentions.unwrap_or_default(),
@@ -1706,7 +1924,9 @@ impl TeamsTools {
         );
         let gif = params.gif;
         let writer = Some(self.writer(session_id.as_deref()));
-        let direct = !self.hub.needs_review(&conversation_id, writer.as_deref());
+        let direct = !self
+            .hub
+            .needs_review(org.id(), &conversation_id, writer.as_deref());
         let free_writing_ask =
             params
                 .ask_free_writing
@@ -1761,6 +1981,7 @@ impl TeamsTools {
                     writer,
                     session_id,
                     direct,
+                    org: org_id,
                 })
                 .map_err(failure)?;
             Ok((proposal, not_mentioned))
@@ -1769,7 +1990,7 @@ impl TeamsTools {
         .map_err(failure)??;
         let mut result =
             json!({ "proposal_id": proposal.id, "state": write_state(proposal.direct) });
-        if let Some(until) = self.free_until(&proposal.conversation_id) {
+        if let Some(until) = self.free_until(proposal.org.as_deref(), &proposal.conversation_id) {
             result["free_until"] = json!(until);
         }
         if !not_mentioned.is_empty() {
@@ -1793,10 +2014,10 @@ impl TeamsTools {
         comment: &str,
         agent: Option<String>,
     ) -> Result<String, String> {
-        self.readable_message(&from.conversation_id, &from.message_id)?;
-        let store = self.store()?;
-        let kind = self.readable_kind(&store, &target_id)?;
-        if !self.hub.policy().can_write(kind, &target_id) {
+        let org = self.home()?;
+        self.readable_message(&org, &from.conversation_id, &from.message_id)?;
+        let kind = self.readable_kind(&org, &target_id)?;
+        if !org.policy.can_write(kind, &target_id) {
             return Err(WRITE_DISABLED.to_owned());
         }
         if kind == ConversationKind::Channel {
@@ -1809,7 +2030,7 @@ impl TeamsTools {
             ));
         }
         let writer = Some(self.writer(None));
-        let direct = !self.hub.needs_review(&target_id, writer.as_deref());
+        let direct = !self.hub.needs_review(None, &target_id, writer.as_deref());
         let proposal = self.hub.add_proposal(NewProposal {
             conversation_id: target_id,
             text: comment.to_owned(),
@@ -1833,13 +2054,14 @@ impl TeamsTools {
         agent: Option<String>,
     ) -> Result<String, String> {
         let target = self.message_target(
+            params.org.as_deref(),
             &params.conversation_id,
             &params.message_id,
             &[("emoji", &params.emoji)],
             params.session_id.as_deref(),
         )?;
         let emoji = params.emoji.trim();
-        if self.reacted(&target.message, emoji) {
+        if self.reacted(target.org.id(), &target.message, emoji) {
             return Err("already reacted with this emoji".to_owned());
         }
         if !self.source.reaction_supported(emoji) {
@@ -1848,6 +2070,7 @@ impl TeamsTools {
             );
         }
         self.propose_action(
+            target.org.id,
             params.conversation_id,
             params.message_id,
             MessageAction::React {
@@ -1865,16 +2088,18 @@ impl TeamsTools {
         agent: Option<String>,
     ) -> Result<String, String> {
         let target = self.message_target(
+            params.org.as_deref(),
             &params.conversation_id,
             &params.message_id,
             &[("emoji", &params.emoji)],
             params.session_id.as_deref(),
         )?;
         let emoji = params.emoji.trim();
-        if !self.reacted(&target.message, emoji) {
+        if !self.reacted(target.org.id(), &target.message, emoji) {
             return Err("the user has no such reaction on this message".to_owned());
         }
         self.propose_action(
+            target.org.id,
             params.conversation_id,
             params.message_id,
             MessageAction::Unreact {
@@ -1892,19 +2117,20 @@ impl TeamsTools {
         agent: Option<String>,
     ) -> Result<String, String> {
         let target = self.message_target(
+            params.org.as_deref(),
             &params.conversation_id,
             &params.message_id,
             &[],
             params.session_id.as_deref(),
         )?;
-        self.ensure_own(&target.message)?;
+        self.ensure_own(target.org.id(), &target.message)?;
         let text = params.text.trim().to_owned();
         if text.is_empty() || text.chars().count() > MAX_PROPOSAL_CHARACTERS {
             return Err(format!(
                 "text must be 1 to {MAX_PROPOSAL_CHARACTERS} characters long"
             ));
         }
-        let (source, store) = (self.source.clone(), target.store);
+        let (source, store) = (self.source.clone(), target.org.store.clone());
         let (conversation_id, raw_mentions) = (
             params.conversation_id.clone(),
             params.mentions.unwrap_or_default(),
@@ -1931,6 +2157,7 @@ impl TeamsTools {
         .await
         .map_err(failure)??;
         let mut result = self.propose_action(
+            target.org.id,
             params.conversation_id,
             params.message_id,
             MessageAction::Edit { text, mentions },
@@ -1949,13 +2176,15 @@ impl TeamsTools {
         agent: Option<String>,
     ) -> Result<String, String> {
         let target = self.message_target(
+            params.org.as_deref(),
             &params.conversation_id,
             &params.message_id,
             &[],
             params.session_id.as_deref(),
         )?;
-        self.ensure_own(&target.message)?;
+        self.ensure_own(target.org.id(), &target.message)?;
         self.propose_action(
+            target.org.id,
             params.conversation_id,
             params.message_id,
             MessageAction::Delete,
@@ -1968,6 +2197,7 @@ impl TeamsTools {
     /// Checks shared by every change to an existing message: the conversation is writable and the message is there.
     fn message_target(
         &self,
+        org: Option<&str>,
         conversation_id: &str,
         message_id: &str,
         fields: &[(&str, &str)],
@@ -1977,15 +2207,17 @@ impl TeamsTools {
             ("conversation_id", conversation_id),
             ("message_id", message_id),
             ("session_id", session_id.unwrap_or_default()),
+            ("org", org.unwrap_or_default()),
         ];
         checked.extend_from_slice(fields);
         ensure_short(&checked)?;
-        let store = self.store()?;
-        let kind = self.readable_kind(&store, conversation_id)?;
-        if !self.hub.policy().can_write(kind, conversation_id) {
+        let org = self.org(org)?;
+        let kind = self.readable_kind(&org, conversation_id)?;
+        if !org.policy.can_write(kind, conversation_id) {
             return Err(WRITE_DISABLED.to_owned());
         }
-        let message = store
+        let message = org
+            .store
             .messages_by_id(conversation_id, &[message_id.to_owned()])
             .map_err(failure)?
             .remove(message_id)
@@ -1993,7 +2225,7 @@ impl TeamsTools {
             .ok_or_else(|| {
                 format!("message_id {message_id} is not a message of this conversation")
             })?;
-        let pending_here = self.hub.pending_reactions(conversation_id);
+        let pending_here = self.hub.pending_reactions(org.id(), conversation_id);
         if pending_here.len() >= MAX_PENDING_REACTIONS
             && !pending_here
                 .iter()
@@ -2003,11 +2235,11 @@ impl TeamsTools {
                 "{MAX_PENDING_REACTIONS} reactions and changes are already waiting in this conversation, wait for the user"
             ));
         }
-        Ok(MessageTarget { store, message })
+        Ok(MessageTarget { org, message })
     }
 
-    fn ensure_own(&self, message: &MessageRecord) -> Result<(), String> {
-        let my_user_id = self.source.me_id();
+    fn ensure_own(&self, org: Option<&str>, message: &MessageRecord) -> Result<(), String> {
+        let my_user_id = self.source.me_id(org);
         if my_user_id.is_some() && message.sender_id == my_user_id {
             Ok(())
         } else {
@@ -2015,10 +2247,10 @@ impl TeamsTools {
         }
     }
 
-    fn reacted(&self, message: &MessageRecord, emoji: &str) -> bool {
-        let my_user_id = self.source.me_id();
+    fn reacted(&self, org: Option<&str>, message: &MessageRecord, emoji: &str) -> bool {
+        let my_user_id = self.source.me_id(org);
         self.source
-            .message_extras(message, my_user_id.as_deref())
+            .message_extras(org, message, my_user_id.as_deref())
             .reactions
             .iter()
             .any(|reaction| reaction.mine && reaction.emoji == base_emoji(emoji))
@@ -2026,6 +2258,7 @@ impl TeamsTools {
 
     fn propose_action(
         &self,
+        org: Option<String>,
         conversation_id: String,
         message_id: String,
         action: MessageAction,
@@ -2033,7 +2266,9 @@ impl TeamsTools {
         agent: Option<String>,
     ) -> Result<serde_json::Value, String> {
         let writer = Some(self.writer(session_id.as_deref()));
-        let direct = !self.hub.needs_review(&conversation_id, writer.as_deref());
+        let direct = !self
+            .hub
+            .needs_review(org.as_deref(), &conversation_id, writer.as_deref());
         let proposal = self
             .hub
             .add_reaction_proposal(NewReactionProposal {
@@ -2044,6 +2279,7 @@ impl TeamsTools {
                 writer,
                 session_id,
                 direct,
+                org,
             })
             .map_err(failure)?;
         let mut result =
@@ -2132,7 +2368,7 @@ impl TeamsTools {
         Ok(response)
     }
 
-    fn free_until(&self, conversation_id: &str) -> Option<String> {
+    fn free_until(&self, org: Option<&str>, conversation_id: &str) -> Option<String> {
         let mut writers = self
             .writers
             .lock()
@@ -2140,47 +2376,36 @@ impl TeamsTools {
             .clone();
         writers.push(format!("connection:{}", self.connection_id));
         self.hub
-            .free_until_for(conversation_id, &writers)
+            .free_until_for(org, conversation_id, &writers)
             .map(timestamp)
     }
 
     /// Results only for conversations the user still allows by their actual kind.
     fn take_readable_outcomes(&self, writers: &[String]) -> Vec<crate::UnseenOutcome> {
-        let Ok(store) = self.store() else {
-            return Vec::new();
-        };
         self.hub
-            .take_readable_outcomes(writers, |policy, conversation_id| {
-                conversation_kind(&store, conversation_id)
+            .take_readable_outcomes(writers, |org, policy, conversation_id| {
+                self.source
+                    .store(org)
                     .ok()
-                    .flatten()
+                    .and_then(|store| conversation_kind(&store, conversation_id).ok().flatten())
                     .is_some_and(|kind| policy.can_read(kind, conversation_id))
             })
-    }
-
-    /// Whether the agent may read this conversation and the app has no messages of it.
-    fn must_load_messages(&self, store: &Store, conversation_id: &str) -> Result<bool, String> {
-        let kind = match conversation_kind(store, conversation_id)? {
-            Some(kind) => kind,
-            None if is_one_on_one_chat_id(conversation_id) => ConversationKind::Chat,
-            None => return Ok(false),
-        };
-        if !self.hub.policy().can_read(kind, conversation_id) {
-            return Ok(false);
-        }
-        let newest = store.messages(conversation_id, None, 1).map_err(failure)?;
-        Ok(newest.is_empty())
     }
 
     /// A slow download goes on after the time limit, so a later call finds its messages.
     async fn load_newest_messages(
         &self,
+        org: Option<&str>,
         conversation_id: &str,
         deadline: tokio::time::Instant,
     ) -> Result<(), String> {
-        let source = self.source.clone();
+        let (source, org) = (self.source.clone(), org.map(str::to_owned));
         let conversation_ids = vec![conversation_id.to_owned()];
-        let download = tokio::spawn(async move { source.refresh_recent(conversation_ids).await });
+        let download = tokio::spawn(async move {
+            source
+                .refresh_recent(org.as_deref(), conversation_ids)
+                .await
+        });
         match tokio::time::timeout_at(deadline, download).await {
             Ok(Ok(loaded)) => loaded.map_err(|error| format!("{NOT_LOADED} ({error})")),
             _ => Err(NOT_LOADED.to_owned()),
@@ -2190,9 +2415,11 @@ impl TeamsTools {
     /// When the user wrote the last message there. None once somebody answered it: then the
     /// silence only begins now.
     fn unanswered_since(&self, conversation_id: &str) -> Result<Option<DateTime<Utc>>, String> {
-        let me = self.source.me_id();
+        let me = self.source.me_id(None);
         let newest = self
-            .store()?
+            .source
+            .store(None)
+            .map_err(failure)?
             .messages(conversation_id, None, 20)
             .map_err(failure)?
             .into_iter()
@@ -2203,15 +2430,24 @@ impl TeamsTools {
             .map(|message| message.created_at))
     }
 
-    /// A message the agent may read now: its conversation is allowed and it is not deleted.
-    pub(crate) fn readable_message(
+    /// [`Self::readable_message`] in the home org, the only one the command works in.
+    pub(crate) fn home_message(
         &self,
         conversation_id: &str,
         message_id: &str,
     ) -> Result<MessageRecord, String> {
-        let store = self.store()?;
-        self.readable_kind(&store, conversation_id)?;
-        store
+        self.readable_message(&self.home()?, conversation_id, message_id)
+    }
+
+    /// A message the agent may read now: its conversation is allowed and it is not deleted.
+    fn readable_message(
+        &self,
+        org: &OrgScope,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<MessageRecord, String> {
+        self.readable_kind(org, conversation_id)?;
+        org.store
             .messages_by_id(conversation_id, &[message_id.to_owned()])
             .map_err(failure)?
             .remove(message_id)
@@ -2223,11 +2459,12 @@ impl TeamsTools {
     pub(crate) fn attached_file(
         &self,
         params: &GetFileParams,
-    ) -> Result<(MessageRecord, FileInfo), String> {
-        let message = self.readable_message(&params.conversation_id, &params.message_id)?;
+    ) -> Result<(Option<String>, MessageRecord, FileInfo), String> {
+        let org = self.org(params.org.as_deref())?;
+        let message = self.readable_message(&org, &params.conversation_id, &params.message_id)?;
         let file = self
             .source
-            .message_extras(&message, None)
+            .message_extras(org.id(), &message, None)
             .files
             .into_iter()
             .find(|file| file.file_id.as_deref() == Some(params.file_id.as_str()))
@@ -2237,19 +2474,17 @@ impl TeamsTools {
                     params.file_id
                 )
             })?;
-        Ok((message, file))
+        Ok((org.id, message, file))
     }
 
     fn readable_kind(
         &self,
-        store: &Store,
+        org: &OrgScope,
         conversation_id: &str,
     ) -> Result<ConversationKind, String> {
-        let policy = self.hub.policy();
-        let kind = conversation_kind(store, conversation_id)?;
-        match kind {
-            Some(kind) if policy.can_read(kind, conversation_id) => Ok(kind),
-            _ => Err(NOT_ALLOWED.to_owned()),
+        match conversation_kind(&org.store, conversation_id)? {
+            Some(kind) if org.policy.can_read(kind, conversation_id) => Ok(kind),
+            _ => Err(org.not_allowed()),
         }
     }
 }
@@ -2466,7 +2701,8 @@ list_meetings and get_transcript only work when the user turned on calendar or t
 find_availability and create_meeting only work when the user allowed organizing meetings; meetings go through the same review as messages. \
 Use wait_for_event to follow new messages, reactions to the user's own messages and to learn what happened to a written message or reaction. \
 After a pending write, call wait_for_event until its result arrives. Unseen results from your writes also arrive with later tool calls, as your_outcomes in an extra text block. \
-In a session rusty-teams started, use schedule_wakeup to come back later instead of waiting, or follow_up to come back when nobody replied in a conversation, if the agent can be resumed. On protocol 2026-07-28 and later, clients that support the MCP Events extension can discover event types with events/list and subscribe using poll delivery with events/poll.";
+In a session rusty-teams started, use schedule_wakeup to come back later instead of waiting, or follow_up to come back when nobody replied in a conversation, if the agent can be resumed. On protocol 2026-07-28 and later, clients that support the MCP Events extension can discover event types with events/list and subscribe using poll delivery with events/poll. \
+Every tool works in the user's home org. To read or write in a guest org the user shared, pass its id or name from list_orgs as org; list results name their org, and events of a guest org carry org.";
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for TeamsTools {
@@ -3429,6 +3665,14 @@ pub(crate) fn conversation_kind(
         .channel(conversation_id)
         .map_err(failure)?
         .map(|_| ConversationKind::Channel))
+}
+
+fn access_name(access: &Access) -> &'static str {
+    match access {
+        Access::None => "none",
+        Access::Selected(_) => "selected",
+        Access::All => "all",
+    }
 }
 
 pub(crate) fn allowed_chats(

@@ -336,6 +336,9 @@ pub struct AppState {
     pub(crate) times_left: usize,
     /// Cancel foreground library batches when the organization is left, even without a render.
     pub(crate) org_leave_cancellations: Vec<Weak<AtomicBool>>,
+    /// A guest org loaded at start only because it is shared with agents, not shown yet this run:
+    /// a refused sign-in closes it quietly instead of opening a sign-in window.
+    pub loaded_for_agents: bool,
     /// Opens the account's guest orgs once the home org signed in; only the home org's state has it.
     pub org_opener: Option<crate::backend::OrgOpener>,
     /// Another loaded org holds the call: one call at a time across orgs, like Teams.
@@ -863,6 +866,7 @@ impl AppState {
             shown: true,
             times_left: 0,
             org_leave_cancellations: Vec::new(),
+            loaded_for_agents: false,
             org_opener: None,
             call_elsewhere: false,
             raise_call_window: false,

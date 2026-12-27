@@ -24,7 +24,8 @@ pub use hub::{
     MeetingAnswer, MeetingEdit, MeetingForward, MeetingOutcome, MeetingProposal, MeetingResponse,
     MessageAction, NO_WINDOW, NewChatDraft, NewProposal, NewReactionProposal, Outcome, Proposal,
     ProposalFile, ProposalImage, ProposalMention, ReactionOutcome, ReactionProposal,
-    ReviewedChange, Revision, StatusChange, StatusChoice, UiEvent, Wakeup, stored_attachments,
+    ReviewedChange, Revision, StatusChange, StatusChoice, UiEvent, Wakeup, org_key,
+    stored_attachments,
 };
 pub use outcomes::{LISTEN_WINDOW, UnseenOutcome};
 pub use policy::{Access, AgentPolicy, ConversationKind, DEFAULT_PORT, normalize_allowed_host};
@@ -38,9 +39,10 @@ pub use source::{
     AbsenceInfo, ActivityInfo, AttendanceInfo, BusySlot, CalendarInfo, CallInfo, CreatedMeeting,
     DirectoryPerson, DraftInfo, EncodedImage, FileInfo, FilePicture, FolderEdit, ForwardedInfo,
     ImageInfo, ImageKind, Invitation, LinkInfo, ListChange, MEETING_OPTIONS, Meeting,
-    MeetingAttendee, MeetingDraft, MentionInfo, MessageExtras, PersonAvailability, PersonDetails,
-    PresenceInfo, QuoteInfo, ReactionInfo, ReadReceiptInfo, ReceiptReaderInfo, SavedFile,
-    SavedInfo, ScheduledInfo, SourceError, SourceFuture, TeamsSource, Transcript, TranscriptTurn,
+    MeetingAttendee, MeetingDraft, MentionInfo, MessageExtras, OrgInfo, PersonAvailability,
+    PersonDetails, PresenceInfo, QuoteInfo, ReactionInfo, ReadReceiptInfo, ReceiptReaderInfo,
+    SavedFile, SavedInfo, ScheduledInfo, SourceError, SourceFuture, TeamsSource, Transcript,
+    TranscriptTurn,
 };
 pub use tools::{mentioned_at, without_hidden_characters};
 

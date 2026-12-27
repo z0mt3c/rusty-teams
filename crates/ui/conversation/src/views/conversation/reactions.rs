@@ -279,6 +279,7 @@ impl ConversationView {
                 }
             }
         });
+        let agent_org = self.agent_org(cx);
         cx.spawn(async move |this, cx| {
             let outcome = match receiver.await {
                 Ok(Ok(())) => Ok(()),
@@ -289,6 +290,7 @@ impl ConversationView {
                 cx.update(|cx| {
                     if outcome.is_ok() {
                         crate::agent_api::resolve_reaction_proposal(
+                            agent_org.as_deref(),
                             &conversation_id,
                             &message_id,
                             proposal_id,

@@ -80,6 +80,7 @@ pub struct AgentApi {
     source: Arc<AppSource>,
     store: Arc<Store>,
     token: String,
+    /// Keyed by `mcp::org_key`: the same chat id can exist in several orgs.
     proposals: HashMap<String, ProposalEntry>,
     reactions: HashMap<(String, String), ReactionProposal>,
     reaction_excerpts: HashMap<String, String>,
@@ -243,7 +244,7 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
     api.update(cx, |api, cx| {
         let _ = api.hub.restore_pending();
         for (conversation_id, grant) in api.hub.free_writing_grants() {
-            api.end_free_writing_at(conversation_id, grant.until, cx);
+            api.end_free_writing_at(grant.org, conversation_id, grant.until, cx);
         }
         if demo && api.hub.pending_meetings().is_empty() {
             let _ = api
@@ -262,8 +263,10 @@ pub fn watch(app: &Entity<AppState>, cx: &mut App) {
         AppEvent::EngineReady | AppEvent::PersonalSessionChanged => session_ready(&app, cx),
         AppEvent::Call => expire_call_changes(&app, cx),
         AppEvent::Messages(chat_id) => personal_chat_changed(&app, chat_id, cx),
-        AppEvent::Caption(line) => note_caption(line, cx),
-        AppEvent::CaptionsEnded { thread, call_id } => clear_captions(thread, *call_id, cx),
+        AppEvent::Caption(line) => note_caption(app.read(cx).agent_org(), line, cx),
+        AppEvent::CaptionsEnded { thread, call_id } => {
+            clear_captions(app.read(cx).agent_org(), thread, *call_id, cx)
+        }
         _ => {}
     })
     .detach();
@@ -291,7 +294,7 @@ fn personal_chat_changed(app: &Entity<AppState>, chat_id: &str, cx: &mut App) {
         return;
     };
     api.update(cx, |api, _| {
-        let my_id = mcp::TeamsSource::me_id(api.source.as_ref());
+        let my_id = mcp::TeamsSource::me_id(api.source.as_ref(), None);
         api.personal_messages
             .chat_changed(&api.store, &api.hub, chat_id, my_id.as_deref());
     });
@@ -325,9 +328,50 @@ fn session_ready(app: &Entity<AppState>, cx: &mut App) {
     let Some(engine) = state.engine.clone() else {
         return;
     };
+    // A guest org's state has it as its active org; the home org's has none.
+    let org = state.orgs.active_guest().map(|org| org.id.clone());
     let files_folder = files::folder(&state.account, state.database.as_deref());
-    if api.source.set_engine(engine.clone(), files_folder) {
-        bridge::spawn_message_bridge(engine, api.hub.clone(), api.source.clone());
+    if (api.source).set_engine(org.as_deref(), engine.clone(), files_folder) {
+        let tasks =
+            bridge::spawn_message_bridge(engine, api.hub.clone(), api.source.clone(), org.clone());
+        api.source.keep_bridge(org.as_deref(), tasks);
+    }
+}
+
+/// A guest org shown in this run: agents reach its cache, if the user shared it.
+pub fn register_org(org: &str, store: Arc<Store>, cx: &App) {
+    if let Some(api) = handle(cx) {
+        api.read(cx).source.add_org(org, store);
+    }
+}
+
+/// Nobody sends a closed org's writes any more, so those waiting to go out directly wait for review.
+pub fn forget_org(org: &str, cx: &mut App) {
+    let Some(api) = handle(cx) else {
+        return;
+    };
+    api.update(cx, |api, cx| {
+        api.source.remove_org(org);
+        let org = Some(org);
+        for entry in api.proposals.values_mut() {
+            if entry.proposal.org.as_deref() == org {
+                entry.proposal.direct = false;
+                api.hub.hold(&entry.proposal.id);
+            }
+        }
+        for reaction in api.reactions.values_mut() {
+            if reaction.org.as_deref() == org {
+                reaction.direct = false;
+            }
+        }
+        cx.notify();
+    });
+}
+
+/// The account's orgs, home included, for their names and `list_orgs`.
+pub fn set_orgs(list: Vec<app_base::orgs::Org>, cx: &App) {
+    if let Some(api) = handle(cx) {
+        api.read(cx).source.set_org_list(list);
     }
 }
 
@@ -385,19 +429,19 @@ pub fn policy(cx: &App) -> AgentPolicy {
         .unwrap_or_default()
 }
 
-pub fn chat_allowed(conversation_id: &str, cx: &App) -> bool {
+/// `org` is the tenant id of the guest org the chat belongs to, `None` the home org.
+pub fn chat_allowed(org: Option<&str>, conversation_id: &str, cx: &App) -> bool {
     let Some(api) = handle(cx) else {
         return false;
     };
-    let api = api.read(cx);
-    let policy = api.hub.policy();
+    let policy = api.read(cx).hub.policy().for_org(org);
     policy.can_read_any_kind(conversation_id)
         && (policy.write || policy.granted.contains(conversation_id))
 }
 
 pub fn me_id(cx: &App) -> Option<String> {
     let api = handle(cx)?;
-    mcp::TeamsSource::me_id(api.read(cx).source.as_ref())
+    mcp::TeamsSource::me_id(api.read(cx).source.as_ref(), None)
 }
 
 /// Gets what was written there meanwhile, for example while the app was closed. None in the demo.
@@ -409,7 +453,7 @@ pub fn fetch_newest(conversation_id: &str, cx: &App) -> Option<Task<bool>> {
     let source = api.source.clone();
     let ids = vec![conversation_id.to_owned()];
     let receiver = runtime::spawn(async move {
-        mcp::TeamsSource::refresh_recent(source.as_ref(), ids)
+        mcp::TeamsSource::refresh_recent(source.as_ref(), None, ids)
             .await
             .is_ok()
     });
@@ -423,33 +467,54 @@ pub fn conversation_readable(conversation_id: &str, cx: &App) -> bool {
     api.read(cx).hub.conversation_authorized(conversation_id)
 }
 
-pub fn allow_chat(conversation_id: &str, cx: &mut App) {
+pub fn allow_chat(org: Option<&str>, conversation_id: &str, cx: &mut App) {
     let Some(api) = handle(cx) else {
         return;
     };
     let conversation_id = conversation_id.to_owned();
+    let org = org.map(str::to_owned);
     api.update(cx, |api, cx| {
-        let is_channel = api.store.channel(&conversation_id).ok().flatten().is_some();
+        let is_channel = api
+            .source
+            .store_or_home(org.as_deref())
+            .channel(&conversation_id)
+            .ok()
+            .flatten()
+            .is_some();
         api.update_policy(
-            move |policy| {
-                policy.enabled = true;
-                policy.write = true;
-                let access = if is_channel {
-                    &mut policy.channels
-                } else {
-                    &mut policy.chats
-                };
-                match access {
-                    Access::All => {}
-                    Access::Selected(ids) => {
-                        ids.insert(conversation_id);
-                    }
-                    Access::None => *access = Access::Selected(BTreeSet::from([conversation_id])),
-                }
-            },
+            move |policy| allow_in(policy, org, conversation_id, is_channel),
             cx,
         );
     });
+}
+
+/// Turns MCP on and lets agents read and write the one conversation in its org. MCP on also
+/// opens the home org with whatever it shared before: the model has no separate home switch.
+fn allow_in(
+    policy: &mut AgentPolicy,
+    org: Option<String>,
+    conversation_id: String,
+    is_channel: bool,
+) {
+    policy.enabled = true;
+    let policy = match org {
+        Some(org) => policy.orgs.entry(org).or_default(),
+        None => policy,
+    };
+    policy.enabled = true;
+    policy.write = true;
+    let access = if is_channel {
+        &mut policy.channels
+    } else {
+        &mut policy.chats
+    };
+    match access {
+        Access::All => {}
+        Access::Selected(ids) => {
+            ids.insert(conversation_id);
+        }
+        Access::None => *access = Access::Selected(BTreeSet::from([conversation_id])),
+    }
 }
 
 pub fn update_policy(cx: &mut App, change: impl FnOnce(&mut AgentPolicy)) {
@@ -458,17 +523,21 @@ pub fn update_policy(cx: &mut App, change: impl FnOnce(&mut AgentPolicy)) {
     }
 }
 
-pub fn proposal(conversation_id: &str, cx: &App) -> Option<ProposalEntry> {
+pub fn proposal(org: Option<&str>, conversation_id: &str, cx: &App) -> Option<ProposalEntry> {
     handle(cx)?
         .read(cx)
         .proposals
-        .get(conversation_id)
-        .filter(|entry| !entry.proposal.direct)
+        .get(&mcp::org_key(org, conversation_id))
+        .filter(|entry| !entry.proposal.direct && entry.proposal.org.as_deref() == org)
         .cloned()
 }
 
-pub fn free_writing(conversation_id: &str, cx: &App) -> Option<mcp::FreeWriting> {
-    handle(cx)?.read(cx).hub.free_writing(conversation_id)
+pub fn free_writing(
+    org: Option<&str>,
+    conversation_id: &str,
+    cx: &App,
+) -> Option<mcp::FreeWriting> {
+    handle(cx)?.read(cx).hub.free_writing(org, conversation_id)
 }
 
 pub fn grant_holder(proposal: &Proposal, cx: &App) -> Option<String> {
@@ -481,6 +550,7 @@ pub fn allow_free_writing(conversation_id: &str, minutes: u32, proposal: &Propos
     };
     let until = chrono::Utc::now() + chrono::Duration::minutes(i64::from(minutes));
     grant_free_writing_until(
+        proposal.org.clone(),
         conversation_id,
         until,
         Some(writer),
@@ -491,11 +561,25 @@ pub fn allow_free_writing(conversation_id: &str, minutes: u32, proposal: &Propos
 }
 
 /// A write window the user opens from the chat menu: any agent, also in a chat not allowed in Settings > MCP and CLI.
-pub fn let_agents_write(conversation_id: &str, until: DateTime<chrono::Utc>, cx: &mut App) {
-    grant_free_writing_until(conversation_id, until, None, None, true, cx);
+pub fn let_agents_write(
+    org: Option<&str>,
+    conversation_id: &str,
+    until: DateTime<chrono::Utc>,
+    cx: &mut App,
+) {
+    grant_free_writing_until(
+        org.map(str::to_owned),
+        conversation_id,
+        until,
+        None,
+        None,
+        true,
+        cx,
+    );
 }
 
 fn grant_free_writing_until(
+    org: Option<String>,
     conversation_id: &str,
     until: DateTime<chrono::Utc>,
     holder: Option<String>,
@@ -507,18 +591,24 @@ fn grant_free_writing_until(
         return;
     };
     api.update(cx, |api, cx| {
-        api.hub
-            .grant_free_writing(conversation_id, until, holder, agent, from_user);
-        api.end_free_writing_at(conversation_id.to_owned(), until, cx);
+        api.hub.grant_free_writing(
+            org.as_deref(),
+            conversation_id,
+            until,
+            holder,
+            agent,
+            from_user,
+        );
+        api.end_free_writing_at(org, conversation_id.to_owned(), until, cx);
         api.reconcile(cx);
         cx.notify();
     });
 }
 
-pub fn stop_free_writing(conversation_id: &str, cx: &mut App) {
+pub fn stop_free_writing(org: Option<&str>, conversation_id: &str, cx: &mut App) {
     if let Some(api) = handle(cx) {
         api.update(cx, |api, cx| {
-            api.hub.stop_free_writing(conversation_id);
+            api.hub.stop_free_writing(org, conversation_id);
             api.reconcile(cx);
             cx.notify();
         });
@@ -549,8 +639,12 @@ pub fn direct_reactions(cx: &App) -> Vec<ReactionProposal> {
         .collect()
 }
 
-pub fn owns_store(store: &Arc<Store>, cx: &App) -> bool {
-    handle(cx).is_some_and(|api| Arc::ptr_eq(&api.read(cx).store, store))
+/// Whether `store` is the cache agents use for this org.
+pub fn owns_store(org: Option<&str>, store: &Arc<Store>, cx: &App) -> bool {
+    handle(cx).is_some_and(|api| {
+        mcp::TeamsSource::store(api.read(cx).source.as_ref(), org)
+            .is_ok_and(|own| Arc::ptr_eq(&own, store))
+    })
 }
 
 pub fn take_for_edit(proposal: &Proposal, cx: &mut App) -> bool {
@@ -559,7 +653,10 @@ pub fn take_for_edit(proposal: &Proposal, cx: &mut App) -> bool {
             // The hub let go of an outdated draft already, only its card still holds the files.
             let outdated = api
                 .proposals
-                .get(&proposal.conversation_id)
+                .get(&mcp::org_key(
+                    proposal.org.as_deref(),
+                    &proposal.conversation_id,
+                ))
                 .is_some_and(|entry| {
                     entry.proposal.id == proposal.id
                         && matches!(entry.status, ProposalStatus::Stale { .. })
@@ -567,7 +664,10 @@ pub fn take_for_edit(proposal: &Proposal, cx: &mut App) -> bool {
             if !outdated && !api.hub.resolve(&proposal.id, Outcome::Edited) {
                 return false;
             }
-            api.proposals.remove(&proposal.conversation_id);
+            api.proposals.remove(&mcp::org_key(
+                proposal.org.as_deref(),
+                &proposal.conversation_id,
+            ));
             cx.notify();
             true
         })
@@ -581,7 +681,8 @@ pub fn take_sent(proposal: &Proposal, cx: &mut App) -> bool {
             if !api.hub.resolve(&proposal.id, Outcome::Sent) {
                 return false;
             }
-            api.proposals.remove(&proposal.conversation_id);
+            let key = mcp::org_key(proposal.org.as_deref(), &proposal.conversation_id);
+            api.proposals.remove(&key);
             cx.notify();
             true
         })
@@ -592,19 +693,24 @@ pub fn take_sent(proposal: &Proposal, cx: &mut App) -> bool {
 /// write without a review away meanwhile; then it stays as a draft that waits for them.
 pub fn take_for_sending(proposal: &Proposal, target: store::OutboxTarget, cx: &mut App) -> bool {
     if !proposal.direct {
-        resolve_proposal(&proposal.conversation_id, Outcome::Sent, cx);
+        resolve_proposal(
+            proposal.org.as_deref(),
+            &proposal.conversation_id,
+            Outcome::Sent,
+            cx,
+        );
         return true;
     }
     handle(cx).is_some_and(|api| {
         api.update(cx, |api, cx| {
             let taken = api.hub.take_direct(proposal, target);
-            let conversation_id = &proposal.conversation_id;
-            let current = (api.proposals.get_mut(conversation_id))
-                .filter(|entry| entry.proposal.id == proposal.id);
+            let key = mcp::org_key(proposal.org.as_deref(), &proposal.conversation_id);
+            let current =
+                (api.proposals.get_mut(&key)).filter(|entry| entry.proposal.id == proposal.id);
             if let Some(entry) = current {
                 entry.proposal.direct = false;
                 if taken {
-                    api.proposals.remove(conversation_id);
+                    api.proposals.remove(&key);
                 }
             }
             cx.notify();
@@ -615,7 +721,10 @@ pub fn take_for_sending(proposal: &Proposal, target: store::OutboxTarget, cx: &m
 
 pub fn begin_upload(proposal: &Proposal, cx: &mut App) -> Option<Arc<AgentHub>> {
     handle(cx)?.update(cx, |api, cx| {
-        let entry = api.proposals.get_mut(&proposal.conversation_id)?;
+        let entry = api.proposals.get_mut(&mcp::org_key(
+            proposal.org.as_deref(),
+            &proposal.conversation_id,
+        ))?;
         if entry.proposal.id != proposal.id
             || !matches!(
                 entry.status,
@@ -635,8 +744,10 @@ pub fn upload_failed(proposal: &Proposal, reason: String, cx: &mut App) {
     if let Some(api) = handle(cx) {
         api.update(cx, |api, cx| {
             api.hub.hold(&proposal.id);
-            if let Some(entry) = api.proposals.get_mut(&proposal.conversation_id)
-                && entry.proposal.id == proposal.id
+            if let Some(entry) = api.proposals.get_mut(&mcp::org_key(
+                proposal.org.as_deref(),
+                &proposal.conversation_id,
+            )) && entry.proposal.id == proposal.id
                 && entry.status == ProposalStatus::Uploading
             {
                 entry.proposal.direct = false;
@@ -647,10 +758,10 @@ pub fn upload_failed(proposal: &Proposal, reason: String, cx: &mut App) {
     }
 }
 
-pub fn hold_for_review(conversation_id: &str, cx: &mut App) {
+pub fn hold_for_review(org: Option<&str>, conversation_id: &str, cx: &mut App) {
     if let Some(api) = handle(cx) {
         api.update(cx, |api, cx| {
-            if let Some(entry) = api.proposals.get_mut(conversation_id) {
+            if let Some(entry) = api.proposals.get_mut(&mcp::org_key(org, conversation_id)) {
                 entry.proposal.direct = false;
                 api.hub.hold(&entry.proposal.id);
                 cx.notify();
@@ -659,10 +770,15 @@ pub fn hold_for_review(conversation_id: &str, cx: &mut App) {
     }
 }
 
-pub fn hold_reaction_for_review(conversation_id: &str, message_id: &str, cx: &mut App) {
+pub fn hold_reaction_for_review(
+    org: Option<&str>,
+    conversation_id: &str,
+    message_id: &str,
+    cx: &mut App,
+) {
     if let Some(api) = handle(cx) {
         api.update(cx, |api, cx| {
-            let key = (conversation_id.to_owned(), message_id.to_owned());
+            let key = (mcp::org_key(org, conversation_id), message_id.to_owned());
             if let Some(reaction) = api.reactions.get_mut(&key) {
                 reaction.direct = false;
                 cx.notify();
@@ -671,14 +787,22 @@ pub fn hold_reaction_for_review(conversation_id: &str, message_id: &str, cx: &mu
     }
 }
 
-pub fn reaction_proposals(conversation_id: &str, cx: &App) -> HashMap<String, ReactionProposal> {
+pub fn reaction_proposals(
+    org: Option<&str>,
+    conversation_id: &str,
+    cx: &App,
+) -> HashMap<String, ReactionProposal> {
     let Some(api) = handle(cx) else {
         return HashMap::new();
     };
     api.read(cx)
         .reactions
         .values()
-        .filter(|reaction| reaction.conversation_id == conversation_id && !reaction.direct)
+        .filter(|reaction| {
+            reaction.conversation_id == conversation_id
+                && reaction.org.as_deref() == org
+                && !reaction.direct
+        })
         .map(|reaction| (reaction.message_id.clone(), reaction.clone()))
         .collect()
 }
@@ -687,11 +811,12 @@ pub fn begin_reaction_execution(proposal_id: &str, cx: &App) -> bool {
     handle(cx).is_some_and(|api| api.read(cx).hub.begin_reaction_execution(proposal_id))
 }
 
-pub fn begin_direct_reaction_execution(proposal_id: &str, cx: &App) -> bool {
+/// `store` is the cache of the org the change belongs to.
+pub fn begin_direct_reaction_execution(proposal_id: &str, store: &Store, cx: &App) -> bool {
     handle(cx).is_some_and(|api| {
         api.read(cx)
             .hub
-            .begin_direct_reaction_execution(proposal_id)
+            .begin_direct_reaction_execution(proposal_id, store)
     })
 }
 
@@ -702,6 +827,7 @@ pub fn release_reaction_execution(proposal_id: &str, cx: &App) {
 }
 
 pub fn resolve_reaction_proposal(
+    org: Option<&str>,
     conversation_id: &str,
     message_id: &str,
     proposal_id: &str,
@@ -710,24 +836,28 @@ pub fn resolve_reaction_proposal(
 ) {
     if let Some(api) = handle(cx) {
         api.update(cx, |api, cx| {
-            api.resolve_reaction(conversation_id, message_id, proposal_id, outcome, cx)
+            let key = (mcp::org_key(org, conversation_id), message_id.to_owned());
+            api.resolve_reaction(key, proposal_id, outcome, cx)
         });
     }
 }
 
-pub fn pending_agents(cx: &App) -> HashMap<String, &'static str> {
+/// Chats of `org` with a draft waiting, to the agent that wrote it.
+pub fn pending_agents(org: Option<&str>, cx: &App) -> HashMap<String, &'static str> {
     let Some(api) = handle(cx) else {
         return HashMap::new();
     };
     api.read(cx)
         .proposals
-        .iter()
-        .filter(|(_, entry)| {
-            !entry.proposal.direct && !matches!(entry.status, ProposalStatus::Stale { .. })
+        .values()
+        .filter(|entry| {
+            entry.proposal.org.as_deref() == org
+                && !entry.proposal.direct
+                && !matches!(entry.status, ProposalStatus::Stale { .. })
         })
-        .map(|(conversation_id, entry)| {
+        .map(|entry| {
             (
-                conversation_id.clone(),
+                entry.proposal.conversation_id.clone(),
                 agent_label(entry.proposal.agent.as_deref()),
             )
         })
@@ -749,8 +879,10 @@ pub fn mark_proposal_seen(proposal_id: &str, cx: &mut App) {
     mark_proposals_seen(cx, |pending| pending.id == proposal_id);
 }
 
-pub fn mark_conversation_proposals_seen(conversation_id: &str, cx: &mut App) {
-    mark_proposals_seen(cx, |pending| pending.conversation_id == conversation_id);
+pub fn mark_conversation_proposals_seen(org: Option<&str>, conversation_id: &str, cx: &mut App) {
+    mark_proposals_seen(cx, |pending| {
+        pending.conversation_id == conversation_id && pending.org.as_deref() == org
+    });
 }
 
 pub fn mark_all_proposals_seen(cx: &mut App) {
@@ -789,6 +921,7 @@ pub fn settle_delivery(outbox_id: &str, result: mcp::DeliveryResult, cx: &App) {
 
 pub fn report_message_batch(
     proposal_id: &str,
+    org: Option<&str>,
     conversation_id: &str,
     sent: Vec<String>,
     held: Vec<String>,
@@ -796,9 +929,14 @@ pub fn report_message_batch(
     cx: &App,
 ) {
     if let Some(api) = handle(cx) {
-        api.read(cx)
-            .hub
-            .report_message_batch(proposal_id, conversation_id, sent, held, reason);
+        api.read(cx).hub.report_message_batch(
+            proposal_id,
+            org,
+            conversation_id,
+            sent,
+            held,
+            reason,
+        );
     }
 }
 
@@ -806,18 +944,27 @@ pub fn may_continue_direct(proposal: &Proposal, target: store::OutboxTarget, cx:
     handle(cx).is_some_and(|api| api.read(cx).hub.may_continue_direct(proposal, target))
 }
 
-pub fn resolve_proposal(conversation_id: &str, outcome: Outcome, cx: &mut App) {
+pub fn resolve_proposal(org: Option<&str>, conversation_id: &str, outcome: Outcome, cx: &mut App) {
     if let Some(api) = handle(cx) {
-        api.update(cx, |api, cx| api.resolve(conversation_id, outcome, cx));
+        api.update(cx, |api, cx| {
+            api.resolve(&mcp::org_key(org, conversation_id), outcome, cx)
+        });
     }
 }
 
-pub fn request_revision(conversation_id: &str, proposal_id: &str, feedback: &str, cx: &mut App) {
+pub fn request_revision(
+    org: Option<&str>,
+    conversation_id: &str,
+    proposal_id: &str,
+    feedback: &str,
+    cx: &mut App,
+) {
     let Some(api) = handle(cx) else {
         return;
     };
+    let key = mcp::org_key(org, conversation_id);
     api.update(cx, |api, cx| {
-        let Some(entry) = api.proposals.get(conversation_id) else {
+        let Some(entry) = api.proposals.get(&key) else {
             return;
         };
         if entry.proposal.id != proposal_id
@@ -833,25 +980,30 @@ pub fn request_revision(conversation_id: &str, proposal_id: &str, feedback: &str
             .request_revision(&entry.proposal.id, feedback)
             .is_some()
         {
-            api.proposals.remove(conversation_id);
+            api.proposals.remove(&key);
             cx.notify();
         }
     });
 }
 
-pub fn revision(conversation_id: &str, cx: &App) -> Option<mcp::Revision> {
-    handle(cx)?.read(cx).hub.revision(conversation_id)
+pub fn revision(org: Option<&str>, conversation_id: &str, cx: &App) -> Option<mcp::Revision> {
+    handle(cx)?.read(cx).hub.revision(org, conversation_id)
 }
 
 pub fn revision_reaches_agent(revision: &mcp::Revision, cx: &App) -> bool {
     handle(cx).is_none_or(|api| api.read(cx).hub.revision_reaches_agent(revision))
 }
 
-pub fn mark_revision_delivered(conversation_id: &str, proposal_id: &str, cx: &App) {
+pub fn mark_revision_delivered(
+    org: Option<&str>,
+    conversation_id: &str,
+    proposal_id: &str,
+    cx: &App,
+) {
     if let Some(api) = handle(cx) {
         api.read(cx)
             .hub
-            .mark_revision_delivered(conversation_id, proposal_id);
+            .mark_revision_delivered(org, conversation_id, proposal_id);
     }
 }
 
@@ -863,20 +1015,21 @@ pub fn forget_unseen_outcomes(proposal_ids: &[&str], writers: &[String], cx: &Ap
     }
 }
 
-pub fn dismiss_revision(conversation_id: &str, cx: &mut App) {
+pub fn dismiss_revision(org: Option<&str>, conversation_id: &str, cx: &mut App) {
     if let Some(api) = handle(cx) {
         api.update(cx, |api, cx| {
-            api.hub.dismiss_revision(conversation_id);
-            api.revision_watchers.remove(conversation_id);
+            api.hub.dismiss_revision(org, conversation_id);
+            api.revision_watchers
+                .remove(&mcp::org_key(org, conversation_id));
             cx.notify();
         });
     }
 }
 
-pub fn fail_proposal(conversation_id: &str, reason: String, cx: &mut App) {
+pub fn fail_proposal(org: Option<&str>, conversation_id: &str, reason: String, cx: &mut App) {
     if let Some(api) = handle(cx) {
         api.update(cx, |api, cx| {
-            if let Some(entry) = api.proposals.get_mut(conversation_id) {
+            if let Some(entry) = api.proposals.get_mut(&mcp::org_key(org, conversation_id)) {
                 entry.status = ProposalStatus::Failed { reason };
                 cx.notify();
             }
@@ -884,26 +1037,28 @@ pub fn fail_proposal(conversation_id: &str, reason: String, cx: &mut App) {
     }
 }
 
-pub fn user_typing(conversation_id: &str, cx: &App) {
+pub fn user_typing(org: Option<&str>, conversation_id: &str, cx: &App) {
     if let Some(api) = handle(cx) {
-        api.read(cx).hub.user_typing(conversation_id);
+        api.read(cx).hub.user_typing(org, conversation_id);
     }
 }
 
-pub fn user_sent(conversation_id: &str, cx: &App) {
+pub fn user_sent(org: Option<&str>, conversation_id: &str, cx: &App) {
     if let Some(api) = handle(cx) {
-        api.read(cx).hub.user_sent(conversation_id);
+        api.read(cx).hub.user_sent(org, conversation_id);
     }
 }
 
-fn note_caption(line: &CaptionLine, cx: &App) {
+fn note_caption(org: Option<&str>, line: &CaptionLine, cx: &App) {
     let Some(api) = handle(cx) else {
         return;
     };
-    let hub = &api.read(cx).hub;
-    let policy = hub.policy();
+    let api = api.read(cx);
+    let hub = &api.hub;
+    let policy = hub.policy().for_org(org);
     if policy.enabled && policy.transcripts {
         hub.push_call_caption(
+            org,
             &line.thread,
             line.call_id,
             &line.caption_id,
@@ -913,11 +1068,11 @@ fn note_caption(line: &CaptionLine, cx: &App) {
     }
 }
 
-fn clear_captions(meeting_chat_id: &str, call_id: u64, cx: &App) {
+fn clear_captions(org: Option<&str>, meeting_chat_id: &str, call_id: u64, cx: &App) {
     if let Some(api) = handle(cx) {
         api.read(cx)
             .hub
-            .clear_call_captions(meeting_chat_id, call_id);
+            .clear_call_captions(org, meeting_chat_id, call_id);
     }
 }
 
@@ -937,8 +1092,13 @@ fn forward_revision(hub: &AgentHub, revision: &mcp::Revision, cx: &mut Context<A
             send_at.to_rfc3339()
         )
     });
+    let org = revision
+        .org
+        .as_ref()
+        .map(|org| format!(", org {org}"))
+        .unwrap_or_default();
     let prompt = format!(
-        "The user asked for changes to your draft in conversation {} (proposal {}): {}\nWrite the message again with write_message.{keep_send_at}",
+        "The user asked for changes to your draft in conversation {}{org} (proposal {}): {}\nWrite the message again with write_message.{keep_send_at}",
         revision.conversation_id, revision.proposal_id, revision.feedback
     );
     let step = tr_with(
@@ -946,6 +1106,7 @@ fn forward_revision(hub: &AgentHub, revision: &mcp::Revision, cx: &mut Context<A
         &[("feedback", revision.feedback.as_str())],
     );
     let held = crate::agents::HeldRevision {
+        org: revision.org.clone(),
         conversation_id: revision.conversation_id.clone(),
         proposal_id: revision.proposal_id.clone(),
         prompt,
@@ -956,35 +1117,42 @@ fn forward_revision(hub: &AgentHub, revision: &mcp::Revision, cx: &mut Context<A
 
 impl AgentApi {
     /// One timer per conversation, using the writer's actual last call.
-    fn watch_listening(&mut self, conversation_id: String, cx: &mut Context<Self>) {
+    fn watch_listening(
+        &mut self,
+        org: Option<String>,
+        conversation_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = mcp::org_key(org.as_deref(), &conversation_id);
         let Some(deadline) = self
             .hub
-            .revision(&conversation_id)
+            .revision(org.as_deref(), &conversation_id)
             .and_then(|revision| self.hub.revision_deadline(&revision))
         else {
-            self.revision_watchers.remove(&conversation_id);
+            self.revision_watchers.remove(&key);
             return;
         };
-        if self.revision_watchers.contains_key(&conversation_id) {
+        if self.revision_watchers.contains_key(&key) {
             return;
         }
-        let watch = conversation_id.clone();
+        let watch = key.clone();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(deadline.saturating_duration_since(std::time::Instant::now()))
                 .await;
             this.update(cx, |api, cx| {
                 api.revision_watchers.remove(&watch);
-                api.watch_listening(watch, cx);
+                api.watch_listening(org, conversation_id, cx);
                 cx.notify();
             })
             .ok();
         });
-        self.revision_watchers.insert(conversation_id, task);
+        self.revision_watchers.insert(key, task);
     }
 
     fn end_free_writing_at(
         &self,
+        org: Option<String>,
         conversation_id: String,
         until: DateTime<chrono::Utc>,
         cx: &mut Context<Self>,
@@ -993,8 +1161,9 @@ impl AgentApi {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(lasting).await;
             this.update(cx, |api, cx| {
-                if api.hub.free_writing(&conversation_id).is_none() {
-                    api.hub.stop_free_writing(&conversation_id);
+                let org = org.as_deref();
+                if api.hub.free_writing(org, &conversation_id).is_none() {
+                    api.hub.stop_free_writing(org, &conversation_id);
                     api.reconcile(cx);
                 }
                 cx.notify();
@@ -1103,12 +1272,19 @@ impl AgentApi {
         cx: &mut Context<Self>,
     ) {
         if let mcp::UiEvent::RevisionRequested(revision) = &event {
-            self.revision_watchers.remove(&revision.conversation_id);
+            self.revision_watchers.remove(&mcp::org_key(
+                revision.org.as_deref(),
+                &revision.conversation_id,
+            ));
             forward_revision(&self.hub, revision, cx);
-            self.watch_listening(revision.conversation_id.clone(), cx);
+            self.watch_listening(revision.org.clone(), revision.conversation_id.clone(), cx);
         }
-        if let mcp::UiEvent::AgentListening { conversation_id } = &event {
-            self.watch_listening(conversation_id.clone(), cx);
+        if let mcp::UiEvent::AgentListening {
+            org,
+            conversation_id,
+        } = &event
+        {
+            self.watch_listening(org.clone(), conversation_id.clone(), cx);
         }
         if let mcp::UiEvent::WakeupScheduled(wakeup) = event {
             if let Some(runs) = crate::agents::runs_handle(cx) {
@@ -1189,7 +1365,7 @@ impl AgentApi {
         }
         if let mcp::UiEvent::ReactionProposalChanged(reaction) = &event
             && let Some(excerpt) = pending::reacted_excerpt(
-                &self.store,
+                &self.source.store_or_home(reaction.org.as_deref()),
                 &reaction.conversation_id,
                 &reaction.message_id,
             )
@@ -1201,7 +1377,7 @@ impl AgentApi {
             &mut self.reactions,
             event,
             pictures,
-            &self.store,
+            &self.source,
         );
         let reactions = &self.reactions;
         self.reaction_excerpts
@@ -1209,8 +1385,8 @@ impl AgentApi {
         cx.notify();
     }
 
-    fn resolve(&mut self, conversation_id: &str, outcome: Outcome, cx: &mut Context<Self>) {
-        let Some(entry) = self.proposals.remove(conversation_id) else {
+    fn resolve(&mut self, key: &str, outcome: Outcome, cx: &mut Context<Self>) {
+        let Some(entry) = self.proposals.remove(key) else {
             return;
         };
         if !matches!(entry.status, ProposalStatus::Stale { .. }) {
@@ -1221,13 +1397,11 @@ impl AgentApi {
 
     fn resolve_reaction(
         &mut self,
-        conversation_id: &str,
-        message_id: &str,
+        key: (String, String),
         proposal_id: &str,
         outcome: ReactionOutcome,
         cx: &mut Context<Self>,
     ) {
-        let key = (conversation_id.to_owned(), message_id.to_owned());
         if self
             .reactions
             .get(&key)
@@ -1333,7 +1507,7 @@ mod tests {
     use std::time::Duration;
 
     use gpui_kit::{AppContext as _, TestAppContext};
-    use mcp::{NewProposal, Proposal, ProposalFile};
+    use mcp::{Access, AgentPolicy, NewProposal, Outcome, Proposal, ProposalFile};
     use store::Store;
 
     use super::{
@@ -1373,14 +1547,14 @@ mod tests {
     #[gpui_kit::test]
     fn an_outdated_draft_can_still_be_edited_once(cx: &mut TestAppContext) {
         let draft = propose_file(cx);
-        cx.update(|cx| super::user_sent("c1", cx));
+        cx.update(|cx| super::user_sent(None, "c1", cx));
         cx.run_until_parked();
         cx.update(|cx| {
-            let entry = proposal("c1", cx).unwrap();
+            let entry = proposal(None, "c1", cx).unwrap();
             assert!(matches!(entry.status, ProposalStatus::Stale { .. }));
             assert_eq!(entry.proposal.files, draft.files);
             assert!(take_for_edit(&draft, cx));
-            assert!(proposal("c1", cx).is_none());
+            assert!(proposal(None, "c1", cx).is_none());
             assert!(!take_for_edit(&draft, cx));
         });
     }
@@ -1392,11 +1566,11 @@ mod tests {
         cx.update(|cx| {
             assert!(begin_upload(&draft, cx).is_some());
             assert!(begin_upload(&draft, cx).is_none(), "one upload at a time");
-            super::user_sent("c1", cx);
+            super::user_sent(None, "c1", cx);
         });
         cx.run_until_parked();
         cx.update(|cx| {
-            let status = |cx: &gpui_kit::App| proposal("c1", cx).unwrap().status;
+            let status = |cx: &gpui_kit::App| proposal(None, "c1", cx).unwrap().status;
             assert_eq!(status(cx), ProposalStatus::Uploading);
             upload_failed(&draft, "offline".into(), cx);
             assert!(matches!(status(cx), ProposalStatus::Failed { .. }));
@@ -1411,16 +1585,110 @@ mod tests {
         let draft = propose_file(cx);
         cx.update(|cx| {
             assert!(begin_upload(&draft, cx).is_some());
-            super::user_sent("c1", cx);
+            super::user_sent(None, "c1", cx);
         });
         cx.run_until_parked();
         cx.update(|cx| {
             upload_failed(&draft, "offline".into(), cx);
-            assert!(proposal("c1", cx).is_some());
+            assert!(proposal(None, "c1", cx).is_some());
             assert!(begin_upload(&draft, cx).is_some());
             assert!(super::take_sent(&draft, cx));
-            assert!(proposal("c1", cx).is_none());
+            assert!(proposal(None, "c1", cx).is_none());
             assert!(!super::take_sent(&draft, cx), "discarded meanwhile");
+        });
+    }
+
+    const GUEST: &str = "guest-id";
+    const NOTES: &str = "48:notes";
+
+    #[gpui_kit::test]
+    fn a_direct_write_of_an_org_that_closed_waits_for_review(cx: &mut TestAppContext) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        cx.update(|cx| super::init(store, true, cx));
+        let hub = cx.update(|cx| super::handle(cx).unwrap().read(cx).hub.clone());
+        let mut policy = hub.saved_policy();
+        policy.orgs.insert(
+            GUEST.to_owned(),
+            AgentPolicy {
+                enabled: true,
+                chats: Access::All,
+                write: true,
+                review: false,
+                ..AgentPolicy::default()
+            },
+        );
+        hub.set_policy(policy);
+        let sent = hub
+            .add_proposal(NewProposal {
+                conversation_id: NOTES.to_owned(),
+                text: "guest draft".to_owned(),
+                org: Some(GUEST.to_owned()),
+                direct: true,
+                ..NewProposal::default()
+            })
+            .unwrap();
+        assert!(sent.direct);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(super::direct_messages(cx).len(), 1);
+            super::forget_org(GUEST, cx);
+            assert!(super::direct_messages(cx).is_empty());
+            assert!(super::proposal(Some(GUEST), NOTES, cx).is_some());
+        });
+    }
+
+    /// A scheduled or forwarded message goes out only through the cache of its own org.
+    #[gpui_kit::test]
+    fn each_org_owns_only_its_own_cache(cx: &mut TestAppContext) {
+        let home = Arc::new(Store::open_in_memory().unwrap());
+        let guest = Arc::new(Store::open_in_memory().unwrap());
+        cx.update(|cx| {
+            super::init(home.clone(), true, cx);
+            assert!(!super::owns_store(Some(GUEST), &guest, cx), "not open");
+            super::register_org(GUEST, guest.clone(), cx);
+            assert!(super::owns_store(None, &home, cx));
+            assert!(super::owns_store(Some(GUEST), &guest, cx));
+            assert!(!super::owns_store(Some(GUEST), &home, cx));
+            assert!(!super::owns_store(None, &guest, cx));
+        });
+    }
+
+    /// Every org has a `48:notes`: the guest's must never act on the home org's.
+    #[gpui_kit::test]
+    fn a_guest_orgs_notes_chat_stays_apart_from_the_home_orgs(cx: &mut TestAppContext) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        cx.update(|cx| super::init(store, false, cx));
+        let hub = cx.update(|cx| super::handle(cx).unwrap().read(cx).hub.clone());
+        // Through the hub: `allow_chat` would also start the server.
+        let mut policy = hub.saved_policy();
+        super::allow_in(&mut policy, Some(GUEST.to_owned()), NOTES.to_owned(), false);
+        assert_eq!(policy.chats, Access::None);
+        hub.set_policy(policy);
+        cx.update(|cx| {
+            assert!(super::chat_allowed(Some(GUEST), NOTES, cx));
+            assert!(!super::chat_allowed(None, NOTES, cx));
+        });
+        hub.add_proposal(NewProposal {
+            conversation_id: NOTES.to_owned(),
+            text: "guest draft".to_owned(),
+            org: Some(GUEST.to_owned()),
+            ..NewProposal::default()
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(super::proposal(None, NOTES, cx).is_none());
+            assert!(super::pending_agents(None, cx).is_empty());
+            assert!(super::pending_agents(Some(GUEST), cx).contains_key(NOTES));
+            super::resolve_proposal(None, NOTES, Outcome::Discarded, cx);
+            let entry = super::proposal(Some(GUEST), NOTES, cx).unwrap();
+            assert_eq!(entry.proposal.org.as_deref(), Some(GUEST));
+        });
+        let until = chrono::Utc::now() + chrono::Duration::minutes(5);
+        hub.grant_free_writing(Some(GUEST), NOTES, until, None, None, true);
+        cx.update(|cx| {
+            assert!(super::free_writing(Some(GUEST), NOTES, cx).is_some());
+            assert!(super::free_writing(None, NOTES, cx).is_none());
         });
     }
 
@@ -1481,7 +1749,13 @@ mod tests {
         });
         let captions = |cx: &mut TestAppContext| {
             cx.run_until_parked();
-            cx.update(|cx| handle(cx).unwrap().read(cx).hub.live_captions("meeting"))
+            cx.update(|cx| {
+                handle(cx)
+                    .unwrap()
+                    .read(cx)
+                    .hub
+                    .live_captions(None, "meeting")
+            })
         };
         app.update(cx, |_, cx| {
             cx.emit(AppEvent::Caption(CaptionLine {

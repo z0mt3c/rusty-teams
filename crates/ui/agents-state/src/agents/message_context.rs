@@ -98,6 +98,10 @@ pub fn build(state: &AppState, conversation_id: &str, message_id: &str) -> Optio
         message_id: message_id.to_owned(),
         message: message_text(&record),
         thread,
+        guest_org: state
+            .orgs
+            .active_guest()
+            .map(|org| (org.id.clone(), org.name.clone())),
     })
 }
 
