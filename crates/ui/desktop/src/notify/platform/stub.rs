@@ -22,6 +22,7 @@ pub fn prepare_toast_window(_handle: NativeHandle) {}
 
 pub fn set_activatable(_handle: NativeHandle, _activatable: bool) {}
 
+#[cfg(not(target_os = "macos"))]
 pub fn work_area(_handle: NativeHandle) -> Option<WorkArea> {
     None
 }
@@ -30,8 +31,10 @@ pub fn work_area_at(_x: i32, _y: i32) -> Option<WorkArea> {
     None
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn place(_handle: NativeHandle, _x: i32, _y: i32, _width: i32, _height: i32) {}
 
+#[cfg(not(target_os = "macos"))]
 pub fn place_rect(_handle: NativeHandle, _x: i32, _y: i32, _width: i32, _height: i32) {}
 
 pub fn stack_group_above(_shared: NativeHandle, _group: &[NativeHandle]) {}

@@ -2702,7 +2702,6 @@ state:
     new_message: "Новое сообщение"
     image: "Изображение"
     file: "Файл"
-    direct: "Личный"
     group_people: "Группа, участников: %{count}"
   scheduled:
     row_time: "Отправка %{when}"
