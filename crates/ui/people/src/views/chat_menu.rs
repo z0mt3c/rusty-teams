@@ -167,7 +167,8 @@ pub fn chat_menu(
         }),
     );
     popup = chat_notifications_submenu(popup, window, cx, context, target);
-    popup = agent_writing_submenu(popup, window, cx, &target.id);
+    let org = context.state.read(cx).agent_org().map(str::to_owned);
+    popup = agent_writing_submenu(popup, window, cx, org, &target.id);
     let partner = (!target.is_group)
         .then(|| context.state.read(cx).one_on_one_partner(&target.id))
         .flatten();
@@ -283,10 +284,11 @@ fn agent_writing_submenu(
     popup: PopupMenu,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
+    org: Option<String>,
     chat_id: &str,
 ) -> PopupMenu {
     let chat_id = chat_id.to_owned();
-    let running = agent_api::free_writing(&chat_id, cx);
+    let running = agent_api::free_writing(org.as_deref(), &chat_id, cx);
     popup.submenu_with_icon(
         Some(menu_icon(IconName::Bot)),
         tr("chat_menu.let_agents_write"),
@@ -294,9 +296,9 @@ fn agent_writing_submenu(
         cx,
         move |submenu, _, _| {
             let grant = |until: fn() -> chrono::DateTime<chrono::Utc>| {
-                let chat_id = chat_id.clone();
+                let (org, chat_id) = (org.clone(), chat_id.clone());
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    agent_api::let_agents_write(&chat_id, until(), cx)
+                    agent_api::let_agents_write(org.as_deref(), &chat_id, until(), cx)
                 }
             };
             let submenu = AGENT_WRITING_CHOICES
@@ -318,13 +320,15 @@ fn agent_writing_submenu(
             };
             let until = running.until.with_timezone(&chrono::Local);
             let until = crate::format::clock_label(&until);
-            let chat_id = chat_id.clone();
+            let (org, chat_id) = (org.clone(), chat_id.clone());
             submenu.separator().item(
                 PopupMenuItem::new(tr_with(
                     "chat_menu.stop_agents_writing",
                     &[("time", &until)],
                 ))
-                .on_click(move |_, _, cx| agent_api::stop_free_writing(&chat_id, cx)),
+                .on_click(move |_, _, cx| {
+                    agent_api::stop_free_writing(org.as_deref(), &chat_id, cx)
+                }),
             )
         },
     )

@@ -9,7 +9,8 @@ use store::{MessageRecord, Store};
 use tokio::sync::mpsc;
 
 use mcp::{
-    AgentHub, EncodedImage, MessageExtras, PresenceInfo, SourceError, SourceFuture, TeamsSource,
+    AgentHub, EncodedImage, MessageExtras, OrgInfo, PresenceInfo, SourceError, SourceFuture,
+    TeamsSource,
 };
 
 use crate::client::app_closed;
@@ -110,11 +111,23 @@ struct OfflineSource {
 }
 
 impl TeamsSource for OfflineSource {
-    fn store(&self) -> Result<Arc<Store>, SourceError> {
-        Ok(self.store.clone())
+    fn orgs(&self) -> Vec<OrgInfo> {
+        vec![OrgInfo {
+            id: String::new(),
+            name: String::new(),
+            home: true,
+            loaded: true,
+        }]
     }
 
-    fn me_id(&self) -> Option<String> {
+    fn store(&self, org: Option<&str>) -> Result<Arc<Store>, SourceError> {
+        match org {
+            None => Ok(self.store.clone()),
+            Some(_) => Err(SourceError::NotConnected),
+        }
+    }
+
+    fn me_id(&self, _org: Option<&str>) -> Option<String> {
         self.store.meta("me_user_id").ok().flatten()
     }
 
@@ -126,7 +139,12 @@ impl TeamsSource for OfflineSource {
         Box::pin(async { Err(SourceError::NotConnected) })
     }
 
-    fn message_extras(&self, record: &MessageRecord, my_user_id: Option<&str>) -> MessageExtras {
+    fn message_extras(
+        &self,
+        _org: Option<&str>,
+        record: &MessageRecord,
+        my_user_id: Option<&str>,
+    ) -> MessageExtras {
         mcp::extras::message_extras_with_names(&self.store, record, my_user_id)
     }
 
@@ -151,7 +169,11 @@ impl TeamsSource for OfflineSource {
         Vec::new()
     }
 
-    fn refresh_recent(&self, _conversations: Vec<String>) -> SourceFuture<'_, ()> {
+    fn refresh_recent<'a>(
+        &'a self,
+        _org: Option<&'a str>,
+        _conversations: Vec<String>,
+    ) -> SourceFuture<'a, ()> {
         Box::pin(async { Err(SourceError::NotConnected) })
     }
 
@@ -159,12 +181,17 @@ impl TeamsSource for OfflineSource {
         false
     }
 
-    fn load_older(&self, _conversation_id: String) -> SourceFuture<'_, ()> {
+    fn load_older<'a>(
+        &'a self,
+        _org: Option<&'a str>,
+        _conversation_id: String,
+    ) -> SourceFuture<'a, ()> {
         Box::pin(async { Err(SourceError::NotConnected) })
     }
 
     fn image<'a>(
         &'a self,
+        _org: Option<&'a str>,
         _message: &'a MessageRecord,
         _image_id: &'a str,
         _max_edge: u32,

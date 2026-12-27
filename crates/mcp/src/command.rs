@@ -37,9 +37,9 @@ use crate::tools::{
     AddReactionParams, CALENDAR_DISABLED, DEFAULT_MEETING_DAYS, DeleteMessageParams,
     EditMessageParams, FileParams, GetFileParams, GetPresenceParams, GetTranscriptParams,
     ImageParams, ListMeetingsParams, MAX_MEETING_DAYS, MAX_PRESENCE_PEOPLE,
-    MAX_PROPOSAL_CHARACTERS, NOT_ALLOWED, NOT_LOADED, REFRESH_TIMEOUT, ReadMessagesParams,
-    RecentMessagesParams, RemoveReactionParams, TRANSCRIPTS_DISABLED, TeamsTools, WRITE_DISABLED,
-    WriteMessageParams, allowed_chats, chat_kind, conversation_kind, is_one_on_one_chat_id,
+    MAX_PROPOSAL_CHARACTERS, NOT_LOADED, REFRESH_TIMEOUT, ReadMessagesParams, RecentMessagesParams,
+    RemoveReactionParams, TRANSCRIPTS_DISABLED, TeamsTools, WRITE_DISABLED, WriteMessageParams,
+    allowed_chats, chat_kind, conversation_kind, is_not_allowed, is_one_on_one_chat_id,
     meeting_chat_readable, mentions_in, message_view, people_of, read_files, timestamp,
 };
 
@@ -117,7 +117,7 @@ impl Failure {
 
     /// The tools answer with a text for the agent; this gives the known ones their code.
     fn from_tool(message: String) -> Self {
-        if message == NOT_ALLOWED {
+        if is_not_allowed(&message) {
             return Self::conversation();
         }
         let code = if message == NOT_LOADED || message.contains("not connected") {
@@ -132,7 +132,7 @@ impl Failure {
 
     /// What a write tool refuses is the caller's to fix, as far as it is not one of these.
     fn from_write(message: String) -> Self {
-        if message == NOT_ALLOWED {
+        if is_not_allowed(&message) {
             return Self::conversation();
         }
         if message == WRITE_DISABLED {
@@ -146,7 +146,7 @@ impl Failure {
 
     /// The arguments are checked before, so what is left is a missing right or Teams itself.
     fn from_calendar(message: String) -> Self {
-        if message == NOT_ALLOWED {
+        if is_not_allowed(&message) {
             return Self::conversation();
         }
         let code = if message.contains("turned off") {
@@ -1105,7 +1105,7 @@ fn short_comment(comment: &str) -> Result<String, Failure> {
 
 impl Commands {
     fn store(&self) -> Result<Arc<Store>, Failure> {
-        self.source.store().map_err(Failure::from_source)
+        self.source.store(None).map_err(Failure::from_source)
     }
 
     fn policy(&self) -> AgentPolicy {
@@ -1125,7 +1125,7 @@ impl Commands {
             "running": true,
             "version": env!("CARGO_PKG_VERSION"),
             "connected": self.source.connected(),
-            "signed_in": self.source.me_id().is_some() && !self.hub.sign_in_needed(),
+            "signed_in": self.source.me_id(None).is_some() && !self.hub.sign_in_needed(),
             "headless": self.hub.is_headless(),
             "allowed": {
                 "chats": access_word(&policy.chats),
@@ -1853,7 +1853,7 @@ impl Commands {
         if asked.presence && kind == ConversationKind::Channel {
             return Err(Failure::argument("--presence works for chats only"));
         }
-        let me = self.source.me_id();
+        let me = self.source.me_id(None);
         let items = people_of(&store, &asked.conversation)
             .map_err(Failure::internal)?
             .entries
@@ -1939,7 +1939,7 @@ impl Commands {
     }
 
     fn is_me(&self, id: &str) -> bool {
-        (self.source.me_id()).is_some_and(|me| me.eq_ignore_ascii_case(id))
+        (self.source.me_id(None)).is_some_and(|me| me.eq_ignore_ascii_case(id))
     }
 
     fn people(&self, asked: PeopleAsked) -> Answer {
@@ -1983,7 +1983,7 @@ impl Commands {
 
     async fn person(&self, asked: PersonAsked) -> Answer {
         let id = match asked.person.as_str() {
-            "me" => (self.source.me_id())
+            "me" => (self.source.me_id(None))
                 .ok_or_else(|| Failure::from_source(SourceError::NotConnected))?,
             _ => asked.person,
         };
@@ -2139,7 +2139,7 @@ impl Commands {
     async fn presence(&self, asked: PresenceAsked) -> Answer {
         let mut ids = asked.people;
         if ids.is_empty() {
-            let me = self.source.me_id();
+            let me = self.source.me_id(None);
             ids.push(me.ok_or_else(|| Failure::from_source(SourceError::NotConnected))?);
         }
         let mut seen = std::collections::HashSet::new();
@@ -2210,6 +2210,7 @@ impl Commands {
         let page = self
             .tools
             .read_messages(Parameters(ReadMessagesParams {
+                org: None,
                 conversation_id: conversation,
                 limit: Some(asked.page.limit()),
                 before_message_id: asked.page.cursor.clone(),
@@ -2348,11 +2349,11 @@ impl Commands {
             .filter(|message| in_window(message.created_at, asked.since, asked.until))
             .collect();
         messages.sort_by_key(|message| std::cmp::Reverse(message.created_at));
-        let me = self.source.me_id();
+        let me = self.source.me_id(None);
         let items = messages
             .into_iter()
             .map(|message| {
-                let view = message_view(self.source.as_ref(), me.as_deref(), message, kind);
+                let view = message_view(self.source.as_ref(), None, me.as_deref(), message, kind);
                 serde_json::to_value(view)
                     .map(renamed)
                     .map_err(Failure::internal)
@@ -2368,6 +2369,7 @@ impl Commands {
         let page = self
             .tools
             .recent_messages(Parameters(RecentMessagesParams {
+                org: None,
                 since: asked.since,
                 limit: Some(asked.page.limit()),
                 unread_only: Some(asked.unread),
@@ -2579,12 +2581,13 @@ impl Commands {
             .remove(&asked.message)
             .filter(|message| !message.deleted)
             .ok_or_else(|| Failure::not_found(format!("no message {}", asked.message)))?;
-        let receipt = (kind != ConversationKind::Channel && self.source.receipts_shown())
-            .then(|| self.source.read_receipt(&message))
+        let receipt = (kind != ConversationKind::Channel && self.source.receipts_shown(None))
+            .then(|| self.source.read_receipt(None, &message))
             .flatten();
         let view = message_view(
             self.source.as_ref(),
-            self.source.me_id().as_deref(),
+            None,
+            self.source.me_id(None).as_deref(),
             message,
             kind,
         );
@@ -2720,6 +2723,7 @@ impl Commands {
         self.readable(&store, &asked.conversation)?;
         let (message_id, file_id) = asked.file.split_once('/').ok_or_else(unknown)?;
         let target = GetFileParams {
+            org: None,
             conversation_id: asked.conversation.clone(),
             message_id: message_id.to_owned(),
             file_id: file_id.to_owned(),
@@ -2730,23 +2734,23 @@ impl Commands {
             Some(picture) => {
                 let message = self
                     .tools
-                    .readable_message(&target.conversation_id, message_id)
+                    .home_message(&target.conversation_id, message_id)
                     .map_err(|_| unknown())?;
-                let known = self.source.message_extras(&message, None).images;
+                let known = self.source.message_extras(None, &message, None).images;
                 let position = known.iter().position(|image| image.image_id == picture);
                 number = Some(position.ok_or_else(unknown)? + 1);
                 self.source.picture_file(&message, picture).await
             }
             None => {
-                let (message, _) = self.tools.attached_file(&target).map_err(|_| unknown())?;
-                self.source.file(&message, file_id, 1).await
+                let (_, message, _) = self.tools.attached_file(&target).map_err(|_| unknown())?;
+                self.source.file(None, &message, file_id, 1).await
             }
         }
         .map_err(Failure::from_source)?;
         // The user may have taken the permission back while it was loading.
         if self
             .tools
-            .readable_message(&target.conversation_id, message_id)
+            .home_message(&target.conversation_id, message_id)
             .is_err()
         {
             let _ = std::fs::remove_file(&saved.path);
@@ -2811,6 +2815,7 @@ impl Commands {
             data_base64: None,
         });
         let params = WriteMessageParams {
+            org: None,
             conversation_id: asked.conversation,
             text: asked.text,
             messages: None,
@@ -2846,6 +2851,7 @@ impl Commands {
     async fn edit(&self, asked: EditAsked) -> Answer {
         let since = self.hub.last_seq();
         let params = EditMessageParams {
+            org: None,
             conversation_id: asked.conversation,
             message_id: asked.message,
             text: asked.text,
@@ -2862,6 +2868,7 @@ impl Commands {
     async fn delete(&self, asked: MessageAsked) -> Answer {
         let since = self.hub.last_seq();
         let params = DeleteMessageParams {
+            org: None,
             conversation_id: asked.conversation,
             message_id: asked.message,
             session_id: None,
@@ -2879,6 +2886,7 @@ impl Commands {
         let agent = Some(AGENT.to_owned());
         let result = if add {
             let params = AddReactionParams {
+                org: None,
                 conversation_id,
                 message_id,
                 emoji,
@@ -2887,6 +2895,7 @@ impl Commands {
             self.tools.add_reaction_as(params, agent).await
         } else {
             let params = RemoveReactionParams {
+                org: None,
                 conversation_id,
                 message_id,
                 emoji,
@@ -3022,6 +3031,7 @@ impl Commands {
             return asked.page.cut(items);
         }
         let params = ListMeetingsParams {
+            org: None,
             start: Some(asked.since),
             end: asked.until,
         };
@@ -3615,6 +3625,7 @@ impl Commands {
     async fn create_meeting(&self, asked: MeetingAsked) -> Answer {
         let since = self.hub.last_seq();
         let params = CreateMeetingParams {
+            org: None,
             subject: asked.title,
             start: asked.start,
             end: asked.end,
@@ -3633,6 +3644,7 @@ impl Commands {
 
     async fn availability(&self, asked: AvailabilityAsked) -> Answer {
         let params = FindAvailabilityParams {
+            org: None,
             attendees: asked.people,
             start: asked.since,
             end: asked.until,
@@ -3699,6 +3711,7 @@ impl Commands {
 
     async fn transcript(&self, asked: TranscriptAsked) -> Answer {
         let params = GetTranscriptParams {
+            org: None,
             meeting_chat_id: asked.conversation,
             recording_id: asked.recording,
         };

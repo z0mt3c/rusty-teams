@@ -36,6 +36,8 @@ pub enum PendingKind {
 pub struct PendingProposal {
     pub id: String,
     pub conversation_id: String,
+    /// Guest org tenant id; `None` is the home org.
+    pub org: Option<String>,
     pub agent: &'static str,
     pub kind: PendingKind,
     pub created_at: DateTime<Utc>,
@@ -145,6 +147,7 @@ pub fn collect(
         .map(|entry| PendingProposal {
             id: entry.proposal.id.clone(),
             conversation_id: entry.proposal.conversation_id.clone(),
+            org: entry.proposal.org.clone(),
             agent: agent_label(entry.proposal.agent.as_deref()),
             kind: PendingKind::Reply {
                 text: match entry.proposal.summary() {
@@ -164,6 +167,7 @@ pub fn collect(
         .map(|reaction| PendingProposal {
             id: reaction.id.clone(),
             conversation_id: reaction.conversation_id.clone(),
+            org: reaction.org.clone(),
             agent: agent_label(reaction.agent.as_deref()),
             kind: match &reaction.action {
                 MessageAction::React { emoji } => PendingKind::Reaction {
@@ -263,6 +267,7 @@ mod tests {
                 session_id: None,
                 created_at: Utc.with_ymd_and_hms(2026, 10, 18, 9, minute, 0).unwrap(),
                 direct: false,
+                org: None,
             },
             body: Arc::new(Vec::new()),
             message_bodies: Vec::new(),
@@ -285,6 +290,7 @@ mod tests {
             session_id: None,
             created_at: Utc.with_ymd_and_hms(2026, 10, 18, 9, minute, 0).unwrap(),
             direct: false,
+            org: None,
         }
     }
 

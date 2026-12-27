@@ -113,6 +113,7 @@ pub(super) fn answer(request: AppRequest, cx: &mut App) -> AppAnswer {
                 action_id: action_id.clone(),
                 conversation_id: conversation_id.clone(),
                 message_id: message_id.clone(),
+                org: None,
             };
             return Ok(super::agent_runs::ask_to_run(&app, request, cx));
         }

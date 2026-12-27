@@ -26,17 +26,25 @@ use crate::views::attachment_tray::Destination;
 use crate::views::composer::{Outgoing, ReplyPreview};
 use crate::views::proposal_card::{needs_upload, outgoing_for};
 
+/// One per loaded org: sends that org's writes through its own engine. Idle once the org closed.
 pub fn install(state: Entity<AppState>, cx: &mut App) {
     let Some(api) = agent_api::handle(cx) else {
         return;
     };
+    let org = state.read(cx).orgs.active_guest().map(|org| org.id.clone());
+    let weak = state.downgrade();
     let reacting: Rc<RefCell<HashSet<String>>> = Rc::default();
     cx.observe(&api, move |_, cx| {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
         for entry in agent_api::direct_messages(cx) {
-            send_message(&state, entry, cx);
+            if entry.proposal.org == org {
+                send_message(&state, entry, cx);
+            }
         }
         for reaction in agent_api::direct_reactions(cx) {
-            if reacting.borrow_mut().insert(reaction.id.clone()) {
+            if reaction.org == org && reacting.borrow_mut().insert(reaction.id.clone()) {
                 apply_change(&state, reaction, reacting.clone(), cx);
             }
         }
@@ -104,19 +112,20 @@ fn route(in_channel: bool, target_message: Option<MessageRecord>) -> Route {
 
 pub(crate) fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &mut App) -> bool {
     let conversation_id = entry.proposal.conversation_id.clone();
+    let org = entry.proposal.org.clone();
     let destination = Destination::of(Some(&conversation_id), &state.read(cx).store);
     let Some(engine) = live_engine(state, cx).filter(|_| !needs_upload(&entry, destination)) else {
-        agent_api::hold_for_review(&conversation_id, cx);
+        agent_api::hold_for_review(org.as_deref(), &conversation_id, cx);
         return false;
     };
     if let Some(reason) = files_refusal(state.read(cx), &conversation_id, &entry.proposal.files) {
-        agent_api::hold_for_review(&conversation_id, cx);
-        agent_api::fail_proposal(&conversation_id, reason, cx);
+        agent_api::hold_for_review(org.as_deref(), &conversation_id, cx);
+        agent_api::fail_proposal(org.as_deref(), &conversation_id, reason, cx);
         return false;
     }
     if let Some(reason) = urgent_refusal(state.read(cx), &entry.proposal) {
-        agent_api::hold_for_review(&conversation_id, cx);
-        agent_api::fail_proposal(&conversation_id, reason, cx);
+        agent_api::hold_for_review(org.as_deref(), &conversation_id, cx);
+        agent_api::fail_proposal(org.as_deref(), &conversation_id, reason, cx);
         return false;
     }
     if let Some(from) = entry.proposal.forward.clone() {
@@ -125,8 +134,13 @@ pub(crate) fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &
     if let Some(send_at) = entry.proposal.send_at
         && send_at <= Utc::now()
     {
-        agent_api::hold_for_review(&conversation_id, cx);
-        agent_api::fail_proposal(&conversation_id, tr("base.schedule.past"), cx);
+        agent_api::hold_for_review(org.as_deref(), &conversation_id, cx);
+        agent_api::fail_proposal(
+            org.as_deref(),
+            &conversation_id,
+            tr("base.schedule.past"),
+            cx,
+        );
         return false;
     }
     let in_channel = destination == Destination::Channel;
@@ -141,8 +155,13 @@ pub(crate) fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &
         && entry.proposal.reply_to_message_id.is_some()
         && target_message.is_none()
     {
-        agent_api::hold_for_review(&conversation_id, cx);
-        agent_api::fail_proposal(&conversation_id, tr("agent_run.message_gone"), cx);
+        agent_api::hold_for_review(org.as_deref(), &conversation_id, cx);
+        agent_api::fail_proposal(
+            org.as_deref(),
+            &conversation_id,
+            tr("agent_run.message_gone"),
+            cx,
+        );
         return false;
     }
     let Route {
@@ -249,8 +268,8 @@ fn schedule(
     send_at: DateTime<Utc>,
     cx: &mut App,
 ) -> bool {
-    if !agent_api::owns_store(engine.store(), cx) {
-        agent_api::hold_for_review(&proposal.conversation_id, cx);
+    if !agent_api::owns_store(proposal.org.as_deref(), engine.store(), cx) {
+        agent_api::hold_for_review(proposal.org.as_deref(), &proposal.conversation_id, cx);
         return false;
     }
     let Some(hub) = agent_api::begin_upload(&proposal, cx) else {
@@ -329,12 +348,17 @@ fn forward(
 ) -> bool {
     let target_id = proposal.conversation_id.clone();
     if message(state, &from.conversation_id, &from.message_id, cx).is_none() {
-        agent_api::hold_for_review(&target_id, cx);
-        agent_api::fail_proposal(&target_id, tr("agent_run.message_gone"), cx);
+        agent_api::hold_for_review(proposal.org.as_deref(), &target_id, cx);
+        agent_api::fail_proposal(
+            proposal.org.as_deref(),
+            &target_id,
+            tr("agent_run.message_gone"),
+            cx,
+        );
         return false;
     }
-    if !agent_api::owns_store(engine.store(), cx) {
-        agent_api::hold_for_review(&target_id, cx);
+    if !agent_api::owns_store(proposal.org.as_deref(), engine.store(), cx) {
+        agent_api::hold_for_review(proposal.org.as_deref(), &target_id, cx);
         return false;
     }
     let Some(hub) = agent_api::begin_upload(&proposal, cx) else {
@@ -722,7 +746,15 @@ fn send_batch(
                     state.raise_notice(hold.notice(held_count), None, cx);
                 });
             }
-            agent_api::report_message_batch(&proposal.id, &conversation_id, sent, held, reason, cx);
+            agent_api::report_message_batch(
+                &proposal.id,
+                proposal.org.as_deref(),
+                &conversation_id,
+                sent,
+                held,
+                reason,
+                cx,
+            );
             agent_api::settle_delivery(&delivery_id, delivery, cx);
         });
     })
@@ -789,15 +821,16 @@ fn apply_change(
         reaction.conversation_id.clone(),
         reaction.message_id.clone(),
     );
+    let org = reaction.org.clone();
     let Some(engine) = live_engine(state, cx) else {
-        agent_api::hold_reaction_for_review(&conversation_id, &message_id, cx);
+        agent_api::hold_reaction_for_review(org.as_deref(), &conversation_id, &message_id, cx);
         reacting.borrow_mut().remove(&reaction.id);
         return;
     };
     let store = state.read(cx).store.clone();
     let Ok(mut records) = store.messages_by_id(&conversation_id, std::slice::from_ref(&message_id))
     else {
-        agent_api::hold_reaction_for_review(&conversation_id, &message_id, cx);
+        agent_api::hold_reaction_for_review(org.as_deref(), &conversation_id, &message_id, cx);
         reacting.borrow_mut().remove(&reaction.id);
         return;
     };
@@ -806,6 +839,7 @@ fn apply_change(
         record.filter(|record| !record.deleted || matches!(reaction.action, MessageAction::Delete))
     else {
         agent_api::resolve_reaction_proposal(
+            org.as_deref(),
             &conversation_id,
             &message_id,
             &reaction.id,
@@ -817,6 +851,7 @@ fn apply_change(
     };
     if record.deleted {
         agent_api::resolve_reaction_proposal(
+            org.as_deref(),
             &conversation_id,
             &message_id,
             &reaction.id,
@@ -828,7 +863,7 @@ fn apply_change(
     }
     let removal = if let MessageAction::Unreact { emoji } = &reaction.action {
         let Some(me) = crate::data::me(&store) else {
-            agent_api::hold_reaction_for_review(&conversation_id, &message_id, cx);
+            agent_api::hold_reaction_for_review(org.as_deref(), &conversation_id, &message_id, cx);
             reacting.borrow_mut().remove(&reaction.id);
             return;
         };
@@ -836,7 +871,7 @@ fn apply_change(
     } else {
         None
     };
-    if !agent_api::begin_direct_reaction_execution(&reaction.id, cx) {
+    if !agent_api::begin_direct_reaction_execution(&reaction.id, &store, cx) {
         reacting.borrow_mut().remove(&reaction.id);
         return;
     }
@@ -849,7 +884,7 @@ fn apply_change(
         })
     {
         agent_api::release_reaction_execution(&reaction.id, cx);
-        agent_api::hold_reaction_for_review(&conversation_id, &message_id, cx);
+        agent_api::hold_reaction_for_review(org.as_deref(), &conversation_id, &message_id, cx);
         reacting.borrow_mut().remove(&reaction.id);
         return;
     }
@@ -904,6 +939,7 @@ fn apply_change(
             }
             if done {
                 agent_api::resolve_reaction_proposal(
+                    org.as_deref(),
                     &conversation_id,
                     &message_id,
                     &reaction.id,
@@ -912,7 +948,12 @@ fn apply_change(
                 );
             } else {
                 agent_api::release_reaction_execution(&reaction.id, cx);
-                agent_api::hold_reaction_for_review(&conversation_id, &message_id, cx);
+                agent_api::hold_reaction_for_review(
+                    org.as_deref(),
+                    &conversation_id,
+                    &message_id,
+                    cx,
+                );
             }
             reacting.borrow_mut().remove(&reaction.id);
         });

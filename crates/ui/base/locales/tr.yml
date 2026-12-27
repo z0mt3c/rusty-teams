@@ -510,6 +510,7 @@ settings:
     chats_selected: "%{count} seçili, toplantı sohbetleri dahil"
     conversation_access: Konuşma erişimi
     could_not_start: Başlatılamadı
+    guest_no_calendar: "Konuk kuruluşların takvimi yoktur; okunacak veya düzenlenecek toplantı yoktur."
     install: Yükle
     installed: Yüklendi
     installing: Yükleniyor...
@@ -526,6 +527,9 @@ settings:
     note_direct: "Agent'lar ve \"teams\" komutu yalnızca burada izin verileni görür. İnceleme olmadan sizin adınıza gönderirler."
     note_review: "Agent'lar ve \"teams\" komutu yalnızca burada izin verileni görür. Hiçbir zaman göndermezler - siz gönderirsiniz."
     off: "Kapalı - agent'lar ve \"teams\" komutu Rusty Teams'e ulaşamaz"
+    org: "Kuruluş"
+    org_detail: "Aşağıdaki ayarlar bu kuruluş için geçerlidir"
+    org_not_loaded: "Sohbetlerini ve kanallarını seçmek için bu kuruluşu bir kez açın."
     out_of_date: Güncel değil - Güncelle
     port: Bağlantı noktası
     port_detail: Yalnızca bu bilgisayar bağlanabilir
@@ -554,6 +558,8 @@ settings:
     running: "Bu bilgisayardaki agent'lar ve \"teams\" komutu Rusty Teams'e ulaşabilir"
     selected: Seçili
     server: "Yerel erişim"
+    share_org: "Bu kuruluşu aracılarla paylaş"
+    share_org_detail: "Kapalı: aracılar bu kuruluşta hiçbir şey görmez"
     token: Belirteç
     transcripts: Toplantı dökümleri
     transcripts_detail: Konuşulan metin agent'ın sağlayıcısına gider

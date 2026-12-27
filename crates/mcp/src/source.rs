@@ -434,10 +434,22 @@ pub enum FolderEdit {
     Delete { folder_id: String },
 }
 
-pub trait TeamsSource: Send + Sync + 'static {
-    fn store(&self) -> Result<Arc<Store>, SourceError>;
+/// An org of the account. Guest orgs only have a cache once they were shown in this app run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgInfo {
+    /// Tenant id; empty for the home org while the account's org list is not known yet.
+    pub id: String,
+    pub name: String,
+    pub home: bool,
+    pub loaded: bool,
+}
 
-    fn me_id(&self) -> Option<String>;
+/// `org` is a guest org's tenant id; `None` is the home org.
+pub trait TeamsSource: Send + Sync + 'static {
+    /// The home org first.
+    fn orgs(&self) -> Vec<OrgInfo>;
+
+    fn store(&self, org: Option<&str>) -> Result<Arc<Store>, SourceError>;
 
     /// Whether the app has a session with Teams, so more than the stored messages can be read.
     fn connected(&self) -> bool {
@@ -450,27 +462,43 @@ pub trait TeamsSource: Send + Sync + 'static {
         Box::pin(async { Err(SourceError::Unsupported("profiles")) })
     }
 
-    fn message_extras(&self, message: &MessageRecord, my_user_id: Option<&str>) -> MessageExtras;
+    fn me_id(&self, org: Option<&str>) -> Option<String>;
+
+    fn message_extras(
+        &self,
+        org: Option<&str>,
+        message: &MessageRecord,
+        my_user_id: Option<&str>,
+    ) -> MessageExtras;
 
     /// Best-effort refresh of read receipts for a chat before `read_messages` inspects them.
     /// Channels, disabled receipts, and offline builds keep cached state.
     /// Whether the account shows read receipts at all. Off means that others see none of the user
     /// and the user none of them.
-    fn receipts_shown(&self) -> bool {
+    fn receipts_shown(&self, _org: Option<&str>) -> bool {
         true
     }
 
-    fn refresh_receipts<'a>(&'a self, _conversation_id: &'a str) -> SourceFuture<'a, ()> {
+    fn refresh_receipts<'a>(
+        &'a self,
+        _org: Option<&'a str>,
+        _conversation_id: &'a str,
+    ) -> SourceFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 
     /// Read receipt state of one cached message, if known (own messages in chats only).
-    fn read_receipt(&self, _message: &MessageRecord) -> Option<ReadReceiptInfo> {
+    fn read_receipt(
+        &self,
+        _org: Option<&str>,
+        _message: &MessageRecord,
+    ) -> Option<ReadReceiptInfo> {
         None
     }
 
     fn image<'a>(
         &'a self,
+        org: Option<&'a str>,
         message: &'a MessageRecord,
         image_id: &'a str,
         max_edge: u32,
@@ -480,6 +508,7 @@ pub trait TeamsSource: Send + Sync + 'static {
     /// scaled down to `max_edge`.
     fn file<'a>(
         &'a self,
+        _org: Option<&'a str>,
         _message: &'a MessageRecord,
         _file_id: &'a str,
         _max_edge: u32,
@@ -511,7 +540,11 @@ pub trait TeamsSource: Send + Sync + 'static {
     ) -> Vec<Vec<std::ops::Range<usize>>>;
 
     /// Fetches the newest messages of every conversation, and fails if one could not be fetched.
-    fn refresh_recent(&self, conversation_ids: Vec<String>) -> SourceFuture<'_, ()>;
+    fn refresh_recent<'a>(
+        &'a self,
+        org: Option<&'a str>,
+        conversation_ids: Vec<String>,
+    ) -> SourceFuture<'a, ()>;
 
     /// Whether older messages than the stored ones can be loaded at all.
     fn loads_older(&self) -> bool {
@@ -519,50 +552,62 @@ pub trait TeamsSource: Send + Sync + 'static {
     }
 
     /// Loads the next older page of a conversation into the store, as scrolling up does.
-    fn load_older(&self, conversation_id: String) -> SourceFuture<'_, ()>;
+    fn load_older<'a>(
+        &'a self,
+        org: Option<&'a str>,
+        conversation_id: String,
+    ) -> SourceFuture<'a, ()>;
 
     /// The meetings that overlap `start..end`, including one that began before `start` or ends
     /// after `end`, as the Teams calendar view returns them. `list_meetings` relies on this to see
     /// the neighbours of a listed meeting.
-    fn calendar(
-        &self,
+    fn calendar<'a>(
+        &'a self,
+        _org: Option<&'a str>,
         _start: DateTime<Utc>,
         _end: DateTime<Utc>,
         _include_details: bool,
-    ) -> SourceFuture<'_, Vec<Meeting>> {
+    ) -> SourceFuture<'a, Vec<Meeting>> {
         Box::pin(async { Err(SourceError::Unsupported("calendar")) })
     }
 
     /// [`TeamsSource::calendar`] with details, but complete ones only for the meetings at these
     /// positions: they cost a request each.
-    fn calendar_page(
-        &self,
+    fn calendar_page<'a>(
+        &'a self,
+        org: Option<&'a str>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         _detailed: Range<usize>,
-    ) -> SourceFuture<'_, Vec<Meeting>> {
-        self.calendar(start, end, true)
+    ) -> SourceFuture<'a, Vec<Meeting>> {
+        self.calendar(org, start, end, true)
     }
 
-    fn transcript<'a>(&'a self, _meeting_chat_id: &'a str) -> SourceFuture<'a, Transcript> {
+    fn transcript<'a>(
+        &'a self,
+        _org: Option<&'a str>,
+        _meeting_chat_id: &'a str,
+    ) -> SourceFuture<'a, Transcript> {
         Box::pin(async { Err(SourceError::Unsupported("transcript")) })
     }
 
     /// The transcript of one recording of the meeting chat, when it has several.
     fn recording_transcript<'a>(
         &'a self,
+        _org: Option<&'a str>,
         _meeting_chat_id: &'a str,
         _recording: SavedRecording,
     ) -> SourceFuture<'a, Transcript> {
         Box::pin(async { Err(SourceError::Unsupported("transcript")) })
     }
 
-    fn availability(
-        &self,
+    fn availability<'a>(
+        &'a self,
+        _org: Option<&'a str>,
         _emails: Vec<String>,
         _start: DateTime<Utc>,
         _end: DateTime<Utc>,
-    ) -> SourceFuture<'_, Vec<PersonAvailability>> {
+    ) -> SourceFuture<'a, Vec<PersonAvailability>> {
         Box::pin(async { Err(SourceError::Unsupported("availability")) })
     }
 
@@ -571,7 +616,11 @@ pub trait TeamsSource: Send + Sync + 'static {
         Box::pin(async { Err(SourceError::Unsupported("gifs")) })
     }
 
-    fn create_meeting(&self, _draft: MeetingDraft) -> SourceFuture<'_, CreatedMeeting> {
+    fn create_meeting<'a>(
+        &'a self,
+        _org: Option<&'a str>,
+        _draft: MeetingDraft,
+    ) -> SourceFuture<'a, CreatedMeeting> {
         Box::pin(async { Err(SourceError::Unsupported("create_meeting")) })
     }
 

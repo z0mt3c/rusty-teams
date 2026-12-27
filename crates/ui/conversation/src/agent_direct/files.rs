@@ -20,8 +20,8 @@ pub(super) fn send(
     mut delivery: Delivery,
     cx: &mut App,
 ) {
-    if !agent_api::owns_store(engine.store(), cx) {
-        agent_api::hold_for_review(&proposal.conversation_id, cx);
+    if !agent_api::owns_store(None, engine.store(), cx) {
+        agent_api::hold_for_review(proposal.org.as_deref(), &proposal.conversation_id, cx);
         return;
     }
     let Some(hub) = agent_api::begin_upload(&proposal, cx) else {

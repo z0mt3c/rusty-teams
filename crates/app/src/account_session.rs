@@ -471,7 +471,7 @@ impl SessionEvents {
                 if let BackendEvent::GuestOrgRefused(tenant_id) = &event
                     && let Some(browser) = &browser
                     && !no_window
-                    && !state.read_with(cx, |state, _| state.in_call())
+                    && !state.read_with(cx, |state, _| state.in_call() || state.loaded_for_agents)
                 {
                     // Another org's call needs the browser. The refusal comes again after it.
                     if cx.update(|cx| crate::loaded_orgs::any_in_call(cx))

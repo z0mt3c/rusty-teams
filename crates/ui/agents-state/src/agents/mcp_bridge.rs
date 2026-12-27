@@ -16,8 +16,9 @@ pub fn session_endpoint(session_id: &str, cx: &App) -> Option<agents::McpEndpoin
     })
 }
 
-pub fn chat_allowed(conversation_id: &str, cx: &App) -> bool {
-    crate::agent_api::chat_allowed(conversation_id, cx)
+/// `org` is the guest org's tenant id, `None` the home org.
+pub fn chat_allowed(org: Option<&str>, conversation_id: &str, cx: &App) -> bool {
+    crate::agent_api::chat_allowed(org, conversation_id, cx)
 }
 
 pub fn me_id(cx: &App) -> Option<String> {
@@ -32,8 +33,8 @@ pub fn conversation_readable(conversation_id: &str, cx: &App) -> bool {
     crate::agent_api::conversation_readable(conversation_id, cx)
 }
 
-pub fn allow_chat(conversation_id: &str, cx: &mut App) {
-    crate::agent_api::allow_chat(conversation_id, cx);
+pub fn allow_chat(org: Option<&str>, conversation_id: &str, cx: &mut App) {
+    crate::agent_api::allow_chat(org, conversation_id, cx);
 }
 
 pub fn rename_session_tokens(from: &str, to: &str, cx: &App) {

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use app_base::orgs::Org;
 use chatsvc::{
     Attendee, Calendar, CalendarEvent, NewEvent, Repeat, ResponseType, ShowAs, Transcripts,
     apply_event_details, strip_html, truncate_preview,
@@ -13,7 +14,7 @@ use futures_util::{StreamExt as _, stream};
 use mcp::{
     AbsenceInfo, ActivityInfo, AttendanceInfo, BusySlot, CalendarInfo, CallInfo, ConversationKind,
     CreatedMeeting, DirectoryPerson, DraftInfo, EncodedImage, FolderEdit, Invitation, ListChange,
-    Meeting, MeetingAnswer, MeetingAttendee, MeetingDraft, MeetingEdit, MessageExtras,
+    Meeting, MeetingAnswer, MeetingAttendee, MeetingDraft, MeetingEdit, MessageExtras, OrgInfo,
     PersonAvailability, PersonDetails, PresenceInfo, ProposalMention, ReadReceiptInfo,
     ReceiptReaderInfo, ReviewedChange, SavedFile, SavedInfo, ScheduledInfo, SourceError,
     SourceFuture, TeamsSource, Transcript, TranscriptTurn,
@@ -34,13 +35,42 @@ use state::scheduled::{conversation_of, pending_drafts, thread_root_of};
 /// Meeting details asked for at the same time: a busy two months can hold hundreds.
 const DETAIL_REQUESTS: usize = 6;
 const IMAGE_WAIT: Duration = Duration::from_secs(10);
-const GUEST_ORG_NO_CALENDAR: &str = "the calendar is not available while a guest org is open";
+const GUEST_ORG_NO_CALENDAR: &str = "a guest org has no calendar in rusty-teams, use the home org";
+const ORG_NOT_OPEN: &str = "this org is not open in rusty-teams";
 
+/// The orgs agents can reach: the home org from the start, a guest org once it was shown.
 pub struct AppSource {
-    store: Arc<Store>,
-    engine: OnceLock<Arc<Engine>>,
+    orgs: Mutex<Orgs>,
+    /// The session of a personal account, which is always the home org.
     personal: Mutex<Option<session::Session>>,
     files_folder: OnceLock<PathBuf>,
+}
+
+#[derive(Default)]
+struct Orgs {
+    /// The account's orgs as the home org lists them, home included.
+    list: Vec<Org>,
+    loaded: Vec<LoadedOrg>,
+}
+
+struct LoadedOrg {
+    /// `None` for the home org.
+    id: Option<String>,
+    store: Arc<Store>,
+    engine: Option<Arc<Engine>>,
+    bridge: Bridge,
+}
+
+/// The org's message bridge tasks; they hold its engine, so they stop when the org closes.
+#[derive(Default)]
+struct Bridge(Vec<tokio::task::AbortHandle>);
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
 }
 
 fn activity_kind(kind: Kind) -> &'static str {
@@ -58,34 +88,117 @@ fn activity_kind(kind: Kind) -> &'static str {
 }
 
 impl AppSource {
-    pub fn new(store: Arc<Store>) -> Self {
+    pub fn new(home: Arc<Store>) -> Self {
         AppSource {
-            store,
-            engine: OnceLock::new(),
+            orgs: Mutex::new(Orgs {
+                list: Vec::new(),
+                loaded: vec![LoadedOrg {
+                    id: None,
+                    store: home,
+                    engine: None,
+                    bridge: Bridge::default(),
+                }],
+            }),
             personal: Mutex::default(),
             files_folder: OnceLock::new(),
         }
     }
 
-    /// `files_folder`: where `get_file` saves.
-    pub fn set_engine(&self, engine: Arc<Engine>, files_folder: Option<PathBuf>) -> bool {
-        if let Some(folder) = files_folder {
-            let _ = self.files_folder.set(folder);
-        }
-        self.engine.set(engine).is_ok()
+    fn lock(&self) -> std::sync::MutexGuard<'_, Orgs> {
+        self.orgs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_org_list(&self, list: Vec<Org>) {
+        self.lock().list = list;
     }
 
     pub(super) fn set_personal_session(&self, session: Option<session::Session>) {
         *self.personal.lock().unwrap() = session;
     }
 
-    fn engine(&self) -> Result<&Arc<Engine>, SourceError> {
-        self.engine.get().ok_or(SourceError::NotConnected)
+    pub fn add_org(&self, org: &str, store: Arc<Store>) {
+        let mut orgs = self.lock();
+        orgs.loaded
+            .retain(|loaded| loaded.id.as_deref() != Some(org));
+        orgs.loaded.push(LoadedOrg {
+            id: Some(org.to_owned()),
+            store,
+            engine: None,
+            bridge: Bridge::default(),
+        });
     }
 
-    /// The Outlook calendar of the open org. A guest has no mailbox there, so a guest org has none.
-    fn calendar_api(&self) -> Result<Calendar, SourceError> {
-        let session = self.engine()?.remote().session();
+    pub fn remove_org(&self, org: &str) {
+        self.lock()
+            .loaded
+            .retain(|loaded| loaded.id.as_deref() != Some(org));
+    }
+
+    /// The engine of each org: true for its first one, which gets the message bridge.
+    /// `files_folder`: where `get_file` saves; the home org's serves every org.
+    pub fn set_engine(
+        &self,
+        org: Option<&str>,
+        engine: Arc<Engine>,
+        files_folder: Option<PathBuf>,
+    ) -> bool {
+        if let Some(folder) = files_folder.filter(|_| org.is_none()) {
+            let _ = self.files_folder.set(folder);
+        }
+        let mut orgs = self.lock();
+        let Some(loaded) = orgs
+            .loaded
+            .iter_mut()
+            .find(|loaded| loaded.id.as_deref() == org)
+        else {
+            return false;
+        };
+        loaded.engine.replace(engine).is_none()
+    }
+
+    /// Ties the bridge tasks to the org: they stop when it closes, or now if it already did.
+    pub fn keep_bridge(&self, org: Option<&str>, tasks: Vec<tokio::task::AbortHandle>) {
+        let tasks = Bridge(tasks);
+        if let Some(loaded) = self
+            .lock()
+            .loaded
+            .iter_mut()
+            .find(|loaded| loaded.id.as_deref() == org)
+        {
+            loaded.bridge = tasks;
+        }
+    }
+
+    fn home(&self) -> Arc<Store> {
+        self.store_or_home(None)
+    }
+
+    /// The org's cache, else the home org's.
+    pub fn store_or_home(&self, org: Option<&str>) -> Arc<Store> {
+        let orgs = self.lock();
+        orgs.loaded
+            .iter()
+            .find(|loaded| loaded.id.as_deref() == org)
+            .unwrap_or(&orgs.loaded[0])
+            .store
+            .clone()
+    }
+
+    fn engine(&self, org: Option<&str>) -> Result<Arc<Engine>, SourceError> {
+        self.lock()
+            .loaded
+            .iter()
+            .find(|loaded| loaded.id.as_deref() == org)
+            .and_then(|loaded| loaded.engine.clone())
+            .ok_or(SourceError::NotConnected)
+    }
+
+    /// The Outlook calendar of the org. A guest has no mailbox there, so a guest org has none.
+    fn calendar_api(&self, org: Option<&str>) -> Result<Calendar, SourceError> {
+        let engine = self.engine(org)?;
+        let session = engine.remote().session();
         if session.tenant().is_some() {
             return Err(SourceError::Failed(GUEST_ORG_NO_CALENDAR.to_owned()));
         }
@@ -94,7 +207,7 @@ impl AppSource {
 
     async fn edit_meeting(&self, edit: &MeetingEdit) -> Result<(), SourceError> {
         let failed = |error: chatsvc::Error| SourceError::Failed(error.to_string());
-        let calendar = self.calendar_api()?;
+        let calendar = self.calendar_api(None)?;
         let (graph_id, current) =
             (calendar.event_for_update(&edit.meeting.id, None).await).map_err(failed)?;
         let mut event = chatsvc::CalendarEvent::default();
@@ -116,7 +229,8 @@ impl AppSource {
         let target = event.as_ref().and_then(options_target).ok_or_else(|| {
             SourceError::Failed(app_base::ui_locale::tr("calls.meeting.err_edit_outdated"))
         })?;
-        let session = self.engine()?.remote().session();
+        let engine = self.engine(None)?;
+        let session = engine.remote().session();
         let before = calling::meeting_options::fetch(session, &target)
             .await
             .map_err(failed)?;
@@ -137,7 +251,7 @@ impl AppSource {
             now - chrono::Duration::days(1),
             now + chrono::Duration::days(60),
         );
-        let events = (self.calendar_api()?.calendar_view(from, until).await)
+        let events = (self.calendar_api(None)?.calendar_view(from, until).await)
             .map_err(|error| SourceError::Failed(error.to_string()))?;
         Ok(events.into_iter().find(|event| event.object_id == event_id))
     }
@@ -145,10 +259,11 @@ impl AppSource {
     /// A picture of `message` as it was sent, fetched when it is not cached.
     async fn stored_picture(
         &self,
+        org: Option<&str>,
         message: &MessageRecord,
         image_id: &str,
     ) -> Result<(teams_core::ImageRef, Vec<u8>), SourceError> {
-        let engine = self.engine()?;
+        let engine = self.engine(org)?;
         let image = teams_core::images(message)
             .into_iter()
             .find(|image| image.id == image_id)
@@ -178,21 +293,48 @@ impl AppSource {
 }
 
 impl TeamsSource for AppSource {
-    fn store(&self) -> Result<Arc<Store>, SourceError> {
-        Ok(self.store.clone())
+    fn orgs(&self) -> Vec<OrgInfo> {
+        let orgs = self.lock();
+        let home = orgs.list.iter().find(|org| !org.guest);
+        let home = OrgInfo {
+            id: home.map(|org| org.id.clone()).unwrap_or_default(),
+            name: home.map(|org| org.name.clone()).unwrap_or_default(),
+            home: true,
+            loaded: true,
+        };
+        let guests = orgs.list.iter().filter(|org| org.guest).map(|org| OrgInfo {
+            id: org.id.clone(),
+            name: org.name.clone(),
+            home: false,
+            loaded: orgs
+                .loaded
+                .iter()
+                .any(|loaded| loaded.id.as_deref() == Some(org.id.as_str())),
+        });
+        std::iter::once(home).chain(guests).collect()
     }
 
-    fn me_id(&self) -> Option<String> {
-        crate::data::me(&self.store).map(|person| person.user_id)
+    fn store(&self, org: Option<&str>) -> Result<Arc<Store>, SourceError> {
+        self.lock()
+            .loaded
+            .iter()
+            .find(|loaded| loaded.id.as_deref() == org)
+            .map(|loaded| loaded.store.clone())
+            .ok_or_else(|| SourceError::Failed(ORG_NOT_OPEN.to_owned()))
+    }
+
+    fn me_id(&self, org: Option<&str>) -> Option<String> {
+        let store = self.store(org).ok()?;
+        crate::data::me(&store).map(|person| person.user_id)
     }
 
     fn connected(&self) -> bool {
-        self.engine().is_ok()
+        self.engine(None).is_ok()
     }
 
     fn person<'a>(&'a self, user_id: &'a str) -> SourceFuture<'a, PersonDetails> {
         Box::pin(async move {
-            let profile = (self.engine()?.person_profile(user_id).await)
+            let profile = (self.engine(None)?.person_profile(user_id).await)
                 .map_err(|error| SourceError::Failed(error.to_string()))?;
             Ok(PersonDetails {
                 email: profile.email,
@@ -228,7 +370,7 @@ impl TeamsSource for AppSource {
                 }
                 result
             } else {
-                chatsvc::PresenceLookup::new(self.engine()?.remote().session())
+                chatsvc::PresenceLookup::new(self.engine(None)?.remote().session())
                     .presences(people)
                     .await
             }
@@ -244,17 +386,26 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn message_extras(&self, message: &MessageRecord, my_user_id: Option<&str>) -> MessageExtras {
-        message_extras_with_names(&self.store, message, my_user_id)
+    fn message_extras(
+        &self,
+        org: Option<&str>,
+        message: &MessageRecord,
+        my_user_id: Option<&str>,
+    ) -> MessageExtras {
+        message_extras_with_names(&self.store_or_home(org), message, my_user_id)
     }
 
-    fn receipts_shown(&self) -> bool {
-        (teams_core::stored_chat_settings(&self.store).settings()).read_receipts
+    fn receipts_shown(&self, org: Option<&str>) -> bool {
+        (teams_core::stored_chat_settings(&self.store_or_home(org)).settings()).read_receipts
     }
 
-    fn refresh_receipts<'a>(&'a self, conversation_id: &'a str) -> SourceFuture<'a, ()> {
+    fn refresh_receipts<'a>(
+        &'a self,
+        org: Option<&'a str>,
+        conversation_id: &'a str,
+    ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(org)?;
             engine
                 .refresh_receipts(conversation_id)
                 .await
@@ -262,8 +413,8 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn read_receipt(&self, message: &MessageRecord) -> Option<ReadReceiptInfo> {
-        let engine = self.engine().ok()?;
+    fn read_receipt(&self, org: Option<&str>, message: &MessageRecord) -> Option<ReadReceiptInfo> {
+        let engine = self.engine(org).ok()?;
         match engine.receipt_state_for(message) {
             teams_core::ReceiptState::Sent => Some(ReadReceiptInfo::Sent),
             teams_core::ReceiptState::Read {
@@ -310,12 +461,13 @@ impl TeamsSource for AppSource {
 
     fn image<'a>(
         &'a self,
+        org: Option<&'a str>,
         message: &'a MessageRecord,
         image_id: &'a str,
         max_edge: u32,
     ) -> SourceFuture<'a, EncodedImage> {
         Box::pin(async move {
-            let (image, bytes) = self.stored_picture(message, image_id).await?;
+            let (image, bytes) = self.stored_picture(org, message, image_id).await?;
             let kind = image.kind();
             let scaled = tokio::task::spawn_blocking(move || downscale(&bytes, max_edge))
                 .await
@@ -343,7 +495,7 @@ impl TeamsSource for AppSource {
                 .get()
                 .ok_or_else(|| SourceError::Failed("there is no folder for files".to_owned()))?
                 .clone();
-            let (picture, bytes) = self.stored_picture(message, image_id).await?;
+            let (picture, bytes) = self.stored_picture(None, message, image_id).await?;
             let name = message.message_id.clone();
             tokio::task::spawn_blocking(move || {
                 super::files::save_picture(&folder, &name, &picture.url, &bytes)
@@ -355,12 +507,13 @@ impl TeamsSource for AppSource {
 
     fn file<'a>(
         &'a self,
+        org: Option<&'a str>,
         message: &'a MessageRecord,
         file_id: &'a str,
         max_edge: u32,
     ) -> SourceFuture<'a, SavedFile> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(org)?;
             let folder = self
                 .files_folder
                 .get()
@@ -369,22 +522,26 @@ impl TeamsSource for AppSource {
                 .into_iter()
                 .find(|(id, _)| id.as_deref() == Some(file_id))
                 .ok_or_else(|| SourceError::Failed(format!("unknown file_id {file_id}")))?;
-            super::files::download(engine, &card, folder, max_edge).await
+            super::files::download(&engine, &card, folder, max_edge).await
         })
     }
 
-    fn refresh_recent(&self, conversation_ids: Vec<String>) -> SourceFuture<'_, ()> {
+    fn refresh_recent<'a>(
+        &'a self,
+        org: Option<&'a str>,
+        conversation_ids: Vec<String>,
+    ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
             // A personal account has no engine.
             let personal = self.personal.lock().unwrap().clone();
-            if let Some(session) = personal {
+            if let Some(session) = personal.filter(|_| org.is_none()) {
                 if session.is_revoked() {
                     return Err(SourceError::NotConnected);
                 }
                 let mut loaded = true;
                 for id in &conversation_ids {
                     loaded &=
-                        state::outbox::refresh_personal_conversation(&session, &self.store, id)
+                        state::outbox::refresh_personal_conversation(&session, &self.home(), id)
                             .await;
                 }
                 return if loaded {
@@ -395,7 +552,7 @@ impl TeamsSource for AppSource {
                     ))
                 };
             }
-            let engine = self.engine()?;
+            let engine = self.engine(org)?;
             let mut result = Ok(());
             for conversation_id in conversation_ids {
                 match engine.fetch_newer(&conversation_id).await {
@@ -414,9 +571,13 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn load_older(&self, conversation_id: String) -> SourceFuture<'_, ()> {
+    fn load_older<'a>(
+        &'a self,
+        org: Option<&'a str>,
+        conversation_id: String,
+    ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
-            match self.engine()?.load_older(&conversation_id).await {
+            match self.engine(org)?.load_older(&conversation_id).await {
                 // Teams creates a new chat with its first message.
                 Err(error) if !error.is_missing_thread() => {
                     Err(SourceError::Failed(error.to_string()))
@@ -426,17 +587,18 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn calendar(
-        &self,
+    fn calendar<'a>(
+        &'a self,
+        org: Option<&'a str>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         include_details: bool,
-    ) -> SourceFuture<'_, Vec<Meeting>> {
+    ) -> SourceFuture<'a, Vec<Meeting>> {
         if include_details {
-            return self.calendar_page(start, end, 0..usize::MAX);
+            return self.calendar_page(org, start, end, 0..usize::MAX);
         }
         Box::pin(async move {
-            let events = (self.calendar_api()?.calendar_view(start, end).await)
+            let events = (self.calendar_api(org)?.calendar_view(start, end).await)
                 .map_err(|error| SourceError::Failed(error.to_string()))?;
             Ok(events
                 .into_iter()
@@ -446,14 +608,15 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn calendar_page(
-        &self,
+    fn calendar_page<'a>(
+        &'a self,
+        org: Option<&'a str>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         detailed: Range<usize>,
-    ) -> SourceFuture<'_, Vec<Meeting>> {
+    ) -> SourceFuture<'a, Vec<Meeting>> {
         Box::pin(async move {
-            let calendar = self.calendar_api()?;
+            let calendar = self.calendar_api(org)?;
             let mut events = calendar
                 .calendar_view(start, end)
                 .await
@@ -506,7 +669,7 @@ impl TeamsSource for AppSource {
 
     fn gifs(&self, query: String) -> SourceFuture<'_, Vec<store::GifRecord>> {
         Box::pin(async move {
-            let found = self.engine()?.search_gifs(&query).await;
+            let found = self.engine(None)?.search_gifs(&query).await;
             let found = found.map_err(|error| SourceError::Failed(error.to_string()))?;
             Ok(found
                 .into_iter()
@@ -520,15 +683,16 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn availability(
-        &self,
+    fn availability<'a>(
+        &'a self,
+        org: Option<&'a str>,
         emails: Vec<String>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> SourceFuture<'_, Vec<PersonAvailability>> {
+    ) -> SourceFuture<'a, Vec<PersonAvailability>> {
         Box::pin(async move {
             let schedules = self
-                .calendar_api()?
+                .calendar_api(org)?
                 .schedules(&emails, start, end)
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))?;
@@ -551,10 +715,14 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn create_meeting(&self, draft: MeetingDraft) -> SourceFuture<'_, CreatedMeeting> {
+    fn create_meeting<'a>(
+        &'a self,
+        org: Option<&'a str>,
+        draft: MeetingDraft,
+    ) -> SourceFuture<'a, CreatedMeeting> {
         Box::pin(async move {
-            let calendar = self.calendar_api()?;
-            let engine = self.engine()?;
+            let calendar = self.calendar_api(org)?;
+            let engine = self.engine(org)?;
             let mut names = Vec::with_capacity(draft.attendees.len());
             for address in &draft.attendees {
                 let users = engine.search_people(address).await.unwrap_or_default();
@@ -572,7 +740,7 @@ impl TeamsSource for AppSource {
 
     fn person_by_email<'a>(&'a self, email: &'a str) -> SourceFuture<'a, Option<DirectoryPerson>> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(None)?;
             let users = engine
                 .search_people(email)
                 .await
@@ -594,9 +762,13 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn transcript<'a>(&'a self, meeting_chat_id: &'a str) -> SourceFuture<'a, Transcript> {
+    fn transcript<'a>(
+        &'a self,
+        org: Option<&'a str>,
+        meeting_chat_id: &'a str,
+    ) -> SourceFuture<'a, Transcript> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(org)?;
             let transcript = Transcripts::new(engine.remote().session())
                 .for_meeting_chat(meeting_chat_id)
                 .await
@@ -607,11 +779,12 @@ impl TeamsSource for AppSource {
 
     fn recording_transcript<'a>(
         &'a self,
+        org: Option<&'a str>,
         meeting_chat_id: &'a str,
         recording: SavedRecording,
     ) -> SourceFuture<'a, Transcript> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(org)?;
             let transcript = Transcripts::new(engine.remote().session())
                 .for_chat_recording(meeting_chat_id, &recording.message_id)
                 .await
@@ -623,7 +796,7 @@ impl TeamsSource for AppSource {
     fn saved_messages(&self) -> SourceFuture<'_, Vec<SavedInfo>> {
         Box::pin(async move {
             let saved = self
-                .engine()?
+                .engine(None)?
                 .list_saved()
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))?;
@@ -645,7 +818,7 @@ impl TeamsSource for AppSource {
     fn scheduled_messages(&self) -> SourceFuture<'_, Vec<ScheduledInfo>> {
         Box::pin(async move {
             let drafts = self
-                .engine()?
+                .engine(None)?
                 .draft_list()
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))?;
@@ -668,7 +841,7 @@ impl TeamsSource for AppSource {
 
     fn pinned_messages<'a>(&'a self, conversation_id: &'a str) -> SourceFuture<'a, Vec<String>> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(None)?;
             let ids: Vec<String> = engine
                 .pinbar(conversation_id)
                 .await
@@ -695,7 +868,7 @@ impl TeamsSource for AppSource {
         followed: bool,
     ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
-            self.engine()?
+            self.engine(None)?
                 .set_post_followed(channel_id, post_id, followed)
                 .await
                 .map(drop)
@@ -711,7 +884,7 @@ impl TeamsSource for AppSource {
         saved: bool,
     ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
-            self.engine()?
+            self.engine(None)?
                 .set_saved(conversation_id, message_id, root_id, saved)
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))
@@ -724,7 +897,7 @@ impl TeamsSource for AppSource {
         message_id: &'a str,
     ) -> SourceFuture<'a, String> {
         Box::pin(async move {
-            self.engine()?
+            self.engine(None)?
                 .message_link(conversation_id, message_id)
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))
@@ -745,7 +918,7 @@ impl TeamsSource for AppSource {
                 },
                 FolderEdit::Delete { folder_id } => FolderChange::Delete { folder_id },
             };
-            self.engine()?
+            self.engine(None)?
                 .change_folders(change)
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))
@@ -753,7 +926,7 @@ impl TeamsSource for AppSource {
     }
 
     fn activity(&self) -> Result<Vec<ActivityInfo>, SourceError> {
-        let Some(snapshot) = teams_core::stored_activity_feed(&self.store) else {
+        let Some(snapshot) = teams_core::stored_activity_feed(&self.home()) else {
             return Ok(Vec::new());
         };
         let feed = feed_of(&snapshot, 0);
@@ -785,7 +958,7 @@ impl TeamsSource for AppSource {
 
     fn mark_activity_read<'a>(&'a self, id: &'a str) -> SourceFuture<'a, ()> {
         Box::pin(async move {
-            self.engine()?
+            self.engine(None)?
                 .mark_activity_read(id)
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))
@@ -798,7 +971,7 @@ impl TeamsSource for AppSource {
         time: DateTime<Utc>,
     ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
-            self.engine()?
+            self.engine(None)?
                 .mark_unread_from(conversation_id, time)
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))
@@ -810,7 +983,7 @@ impl TeamsSource for AppSource {
         meeting_chat_id: &'a str,
     ) -> SourceFuture<'a, Option<Vec<AttendanceInfo>>> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(None)?;
             let report = chatsvc::Recap::new(engine.remote().session())
                 .attendance(meeting_chat_id)
                 .await
@@ -834,7 +1007,7 @@ impl TeamsSource for AppSource {
 
     fn call_log(&self) -> SourceFuture<'_, Vec<CallInfo>> {
         Box::pin(async move {
-            let entries = (self.engine()?.list_call_logs().await)
+            let entries = (self.engine(None)?.list_call_logs().await)
                 .map_err(|error| SourceError::Failed(error.to_string()))?;
             let mut calls: Vec<CallInfo> = entries
                 .into_iter()
@@ -866,7 +1039,7 @@ impl TeamsSource for AppSource {
     ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
             let change = chatsvc::EventChange::Categories(names);
-            (self.calendar_api()?)
+            (self.calendar_api(None)?)
                 .change_event(meeting_id, None, &change)
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))
@@ -874,7 +1047,7 @@ impl TeamsSource for AppSource {
     }
 
     fn calendars(&self) -> Result<Vec<CalendarInfo>, SourceError> {
-        let calendars = store::load_calendar_accounts(&self.store).outlook_calendars;
+        let calendars = store::load_calendar_accounts(&self.home()).outlook_calendars;
         Ok((calendars.into_iter())
             .map(|calendar| CalendarInfo {
                 kind: match (calendar.group, calendar.shared) {
@@ -896,7 +1069,7 @@ impl TeamsSource for AppSource {
         end: DateTime<Utc>,
     ) -> SourceFuture<'a, Vec<Meeting>> {
         Box::pin(async move {
-            let accounts = store::load_calendar_accounts(&self.store);
+            let accounts = store::load_calendar_accounts(&self.home());
             let known = (accounts.outlook_calendars.into_iter())
                 .find(|calendar| calendar.id == calendar_id)
                 .ok_or_else(|| SourceError::Failed("the calendar is gone".to_owned()))?;
@@ -906,7 +1079,7 @@ impl TeamsSource for AppSource {
                 group: known.group,
                 owned: !known.shared,
             };
-            let events = (self.calendar_api()?)
+            let events = (self.calendar_api(None)?)
                 .other_calendar_view(&calendar, start, end)
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))?;
@@ -923,14 +1096,15 @@ impl TeamsSource for AppSource {
                 return Ok(None);
             };
             let details = self
-                .calendar_api()?
+                .calendar_api(None)?
                 .event_details(&event.object_id, event.ical_uid.as_deref())
                 .await
                 .map_err(|error| SourceError::Failed(error.to_string()))?;
             apply_event_details(&mut event, &details);
             let options = match options_target(&event) {
                 Some(target) => {
-                    let session = self.engine()?.remote().session();
+                    let engine = self.engine(None)?;
+                    let session = engine.remote().session();
                     match calling::meeting_options::fetch(session, &target).await {
                         Ok(options) => meeting_options::named(&options),
                         Err(error) => {
@@ -967,7 +1141,7 @@ impl TeamsSource for AppSource {
     fn absence(&self) -> SourceFuture<'_, AbsenceInfo> {
         Box::pin(async move {
             let failed = |error: String| SourceError::Failed(error);
-            let mailbox = (self.engine()?.remote().mailbox_settings().await)
+            let mailbox = (self.engine(None)?.remote().mailbox_settings().await)
                 .map_err(|error| failed(error.to_string()))?;
             let replies = (mailbox.automatic_replies.as_ref())
                 .ok_or_else(|| failed("Outlook did not send the automatic replies".to_owned()))?;
@@ -993,7 +1167,7 @@ impl TeamsSource for AppSource {
         change: ReviewedChange,
     ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(None)?;
             match change {
                 ReviewedChange::Rename(title) => engine.rename_chat(conversation_id, &title).await,
                 ReviewedChange::AddPeople(people) => {
@@ -1045,14 +1219,14 @@ impl TeamsSource for AppSource {
                         MeetingAnswer::Maybe => chatsvc::Reply::Tentative,
                     };
                     return self
-                        .calendar_api()?
+                        .calendar_api(None)?
                         .respond(&response.meeting_id, None, reply, true, &response.comment)
                         .await
                         .map_err(|error| SourceError::Failed(error.to_string()));
                 }
                 ReviewedChange::DeleteMeeting { meeting, .. } => {
                     return self
-                        .calendar_api()?
+                        .calendar_api(None)?
                         .delete_event(&meeting.id, None)
                         .await
                         .map_err(|error| SourceError::Failed(error.to_string()));
@@ -1071,7 +1245,7 @@ impl TeamsSource for AppSource {
                     });
                     let people: Vec<_> = people.collect();
                     return self
-                        .calendar_api()?
+                        .calendar_api(None)?
                         .forward(&forward.meeting.id, None, &people, &forward.comment)
                         .await
                         .map_err(|error| SourceError::Failed(error.to_string()));
@@ -1092,7 +1266,7 @@ impl TeamsSource for AppSource {
 
     fn draft(&self, conversation_id: &str) -> Result<Option<DraftInfo>, SourceError> {
         let failed = |error: store::Error| SourceError::Failed(error.to_string());
-        let Some(record) = self.store.draft(conversation_id).map_err(failed)? else {
+        let Some(record) = self.home().draft(conversation_id).map_err(failed)? else {
             return Ok(None);
         };
         // One this version cannot read may hold anything.
@@ -1120,9 +1294,9 @@ impl TeamsSource for AppSource {
                     .ok_or_else(|| SourceError::Failed("the draft cannot be stored".to_owned()))
             })
             .transpose()?;
-        let current = self.store.draft(conversation_id).map_err(failed)?;
+        let current = self.home().draft(conversation_id).map_err(failed)?;
         let expected = current.as_ref().map(|current| current.payload.as_str());
-        let replaced = (self.store)
+        let replaced = (self.home())
             .replace_draft(conversation_id, expected, record.as_ref())
             .map_err(failed)?;
         if !replaced {
@@ -1140,7 +1314,7 @@ impl TeamsSource for AppSource {
         change: ListChange,
     ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
-            let engine = self.engine()?;
+            let engine = self.engine(None)?;
             let channel = kind == ConversationKind::Channel;
             match change {
                 ListChange::Muted(muted) => engine.set_chat_muted(conversation_id, muted).await,
@@ -1155,7 +1329,7 @@ impl TeamsSource for AppSource {
                     engine.move_to_folder(conversation_id, &folder, None).await
                 }
                 ListChange::Folder(None) => {
-                    let current = crate::data::folders(&self.store)
+                    let current = crate::data::folders(&self.home())
                         .into_iter()
                         .find(|folder| {
                             folder.kind == crate::data::FolderKind::UserCreated
@@ -1175,7 +1349,7 @@ impl TeamsSource for AppSource {
                     engine.set_channel_pinned(conversation_id, pinned).await
                 }
                 ListChange::Pinned(pinned) => {
-                    let favorites = crate::data::folders(&self.store)
+                    let favorites = crate::data::folders(&self.home())
                         .into_iter()
                         .find(|folder| {
                             folder.kind == crate::data::FolderKind::Favorites
@@ -1351,7 +1525,7 @@ mod tests {
     #[test]
     fn a_personal_account_uses_its_own_session_without_a_work_engine() {
         let source = source();
-        let engine = crate::app_state::test_engine(source.store.clone());
+        let engine = crate::app_state::test_engine(source.home());
         let session = engine.remote().session().clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1361,7 +1535,7 @@ mod tests {
         source.set_personal_session(Some(session.clone()));
         // The test transport has no browser tab, so the lookup reaches the transport and fails.
         assert!(matches!(lookup(), Err(mcp::SourceError::Failed(_))));
-        let refresh = || runtime.block_on(source.refresh_recent(vec!["19:chat".to_owned()]));
+        let refresh = || runtime.block_on(source.refresh_recent(None, vec!["19:chat".to_owned()]));
         assert!(matches!(refresh(), Err(mcp::SourceError::Failed(_))));
         session.revoke();
         assert!(matches!(lookup(), Err(mcp::SourceError::NotConnected)));
@@ -1427,6 +1601,69 @@ mod tests {
         assert_eq!(bare.is_series_master, None);
         assert_eq!(bare.cancelled, None);
         assert!(bare.attendees.is_empty());
+    }
+
+    #[test]
+    fn each_org_has_its_own_cache_and_a_guest_counts_once_it_is_open() {
+        let org = |id: &str, name: &str, guest: bool| app_base::orgs::Org {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            guest,
+            member: false,
+        };
+        let home = Arc::new(Store::open_in_memory().unwrap());
+        let guest = Arc::new(Store::open_in_memory().unwrap());
+        guest
+            .upsert_chats(&[store::ChatRecord {
+                id: "19:g@thread.v2".to_owned(),
+                ..store::ChatRecord::default()
+            }])
+            .unwrap();
+        let source = AppSource::new(home.clone());
+        source.set_org_list(vec![
+            org("home-id", "Home", false),
+            org("guest-id", "Guest", true),
+        ]);
+        let orgs = source.orgs();
+        assert_eq!((orgs[0].id.as_str(), orgs[0].home), ("home-id", true));
+        assert_eq!((orgs[1].id.as_str(), orgs[1].loaded), ("guest-id", false));
+        assert!(source.store(Some("guest-id")).is_err());
+
+        source.add_org("guest-id", guest.clone());
+        assert!(source.orgs()[1].loaded);
+        assert!(Arc::ptr_eq(
+            &source.store(Some("guest-id")).unwrap(),
+            &guest
+        ));
+        assert!(Arc::ptr_eq(&source.store(None).unwrap(), &home));
+        source.remove_org("guest-id");
+        assert!(!source.orgs()[1].loaded);
+    }
+
+    #[test]
+    fn closing_a_guest_org_stops_its_message_bridge() {
+        let source = AppSource::new(Arc::new(Store::open_in_memory().unwrap()));
+        let bridge = || crate::runtime::spawn_abortable(std::future::pending::<()>()).1;
+        let stopped = |task: &tokio::task::AbortHandle| {
+            (0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                task.is_finished()
+            })
+        };
+        source.add_org("guest-id", Arc::new(Store::open_in_memory().unwrap()));
+        let (first, home) = (bridge(), bridge());
+        source.keep_bridge(Some("guest-id"), vec![first.clone()]);
+        source.keep_bridge(None, vec![home.clone()]);
+        source.add_org("guest-id", Arc::new(Store::open_in_memory().unwrap()));
+        assert!(stopped(&first), "reopening starts over");
+        let second = bridge();
+        source.keep_bridge(Some("guest-id"), vec![second.clone()]);
+        source.remove_org("guest-id");
+        assert!(stopped(&second));
+        let late = bridge();
+        source.keep_bridge(Some("guest-id"), vec![late.clone()]);
+        assert!(stopped(&late), "an org closed meanwhile gets no bridge");
+        assert!(!home.is_finished());
     }
 
     #[test]

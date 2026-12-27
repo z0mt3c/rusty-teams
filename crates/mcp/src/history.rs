@@ -42,6 +42,8 @@ impl HistoryPage {
 
 pub(crate) struct HistoryReader<'a> {
     pub source: &'a Arc<dyn TeamsSource>,
+    /// Guest org tenant id; `None` is the home org.
+    pub org: Option<&'a str>,
     pub store: &'a Store,
     /// One load at a time: a second one from the same place would only repeat the first.
     pub loads: &'a Arc<Mutex<()>>,
@@ -95,9 +97,10 @@ impl HistoryReader<'_> {
         }
         let source = self.source.clone();
         let id = conversation_id.to_owned();
+        let org = self.org.map(str::to_owned);
         let load = tokio::spawn(async move {
             let _turn = turn;
-            source.load_older(id).await
+            source.load_older(org.as_deref(), id).await
         });
         match timeout_at(self.deadline, load).await {
             Ok(Ok(loaded)) => loaded.map_err(|error| not_loaded(&error))?,

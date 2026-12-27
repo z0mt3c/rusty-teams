@@ -531,6 +531,8 @@ pub struct AgentProposalRecord {
     pub created_at: DateTime<Utc>,
     pub state: String,
     pub resolved_at: Option<DateTime<Utc>>,
+    /// Tenant id of a guest org; `None` is the home org.
+    pub org: Option<String>,
 }
 
 /// A GIF of the picker. A message only has its address.
@@ -573,4 +575,6 @@ pub struct AgentReactionRecord {
     /// The new text of an edit.
     pub text: Option<String>,
     pub mentions: Vec<AgentProposalMention>,
+    /// Tenant id of a guest org; `None` is the home org.
+    pub org: Option<String>,
 }

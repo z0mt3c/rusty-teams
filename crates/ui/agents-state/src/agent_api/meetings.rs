@@ -83,7 +83,7 @@ pub fn create_meeting(proposal_id: &str, cx: &mut App) {
         return;
     }
     let draft = proposal.draft.clone();
-    let receiver = crate::runtime::spawn(async move { source.create_meeting(draft).await });
+    let receiver = crate::runtime::spawn(async move { source.create_meeting(None, draft).await });
     cx.spawn(async move |cx| match receiver.await {
         Ok(Ok(created)) => {
             hub.resolve_meeting(&proposal.id, MeetingOutcome::Created, created.join_url)
